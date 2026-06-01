@@ -25,7 +25,7 @@ func TestAddUser(t *testing.T) {
 			Name:       "Test User One",
 			Email:      "test1@example.com",
 			Password:   "testpassword123",
-			Roles:      []string{"user"},
+			Roles:      []string{"manager"},
 			Projects:   []string{"project1", "project2"},
 			AuthSource: schema.AuthViaLocalPassword,
 		}
@@ -73,6 +73,7 @@ func TestAddUser(t *testing.T) {
 	t.Run("add duplicate user fails", func(t *testing.T) {
 		user := &schema.User{
 			Username:   "testuser3",
+			Password:   "password123",
 			Roles:      []string{"user"},
 			Projects:   []string{},
 			AuthSource: schema.AuthViaLocalPassword,
@@ -87,6 +88,86 @@ func TestAddUser(t *testing.T) {
 		err = r.DelUser("testuser3")
 		require.NoError(t, err)
 	})
+
+	t.Run("add regular user without password fails", func(t *testing.T) {
+		user := &schema.User{
+			Username:   "testuser4",
+			Roles:      []string{"user"},
+			Projects:   []string{},
+			AuthSource: schema.AuthViaLocalPassword,
+		}
+
+		err := r.AddUser(user)
+		assert.Error(t, err, "Adding regular user without password should fail")
+		assert.Contains(t, err.Error(), "only API and LDAP users are allowed to have a blank password")
+	})
+
+	t.Run("add API user without password succeeds", func(t *testing.T) {
+		user := &schema.User{
+			Username:   "testuser5",
+			Roles:      []string{"api"},
+			Projects:   []string{},
+			AuthSource: schema.AuthViaLocalPassword,
+		}
+
+		err := r.AddUser(user)
+		require.NoError(t, err)
+
+		retrieved, err := r.GetUser("testuser5")
+		require.NoError(t, err)
+		assert.Empty(t, retrieved.Password)
+
+		err = r.DelUser("testuser5")
+		require.NoError(t, err)
+	})
+
+	t.Run("add manager without project fails", func(t *testing.T) {
+		user := &schema.User{
+			Username:   "testuser6",
+			Password:   "password123",
+			Roles:      []string{"manager"},
+			Projects:   []string{},
+			AuthSource: schema.AuthViaLocalPassword,
+		}
+
+		err := r.AddUser(user)
+		assert.Error(t, err, "Adding manager without project should fail")
+		assert.Contains(t, err.Error(), "managers require at least one project")
+	})
+
+	t.Run("add non-manager with project fails", func(t *testing.T) {
+		user := &schema.User{
+			Username:   "testuser7",
+			Password:   "password123",
+			Roles:      []string{"user"},
+			Projects:   []string{"proj1"},
+			AuthSource: schema.AuthViaLocalPassword,
+		}
+
+		err := r.AddUser(user)
+		assert.Error(t, err, "Adding non-manager with project should fail")
+		assert.Contains(t, err.Error(), "only managers can have assigned projects")
+	})
+
+	t.Run("add manager with empty string project gets cleaned", func(t *testing.T) {
+		user := &schema.User{
+			Username:   "testuser8",
+			Password:   "password123",
+			Roles:      []string{"manager"},
+			Projects:   []string{"", "proj1", ""},
+			AuthSource: schema.AuthViaLocalPassword,
+		}
+
+		err := r.AddUser(user)
+		require.NoError(t, err)
+
+		retrieved, err := r.GetUser("testuser8")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"proj1"}, retrieved.Projects, "Empty string projects should be cleaned")
+
+		err = r.DelUser("testuser8")
+		require.NoError(t, err)
+	})
 }
 
 func TestGetUser(t *testing.T) {
@@ -98,7 +179,8 @@ func TestGetUser(t *testing.T) {
 			Username:   "getuser1",
 			Name:       "Get User",
 			Email:      "getuser@example.com",
-			Roles:      []string{"user", "admin"},
+			Password:   "password123",
+			Roles:      []string{"user", "manager"},
 			Projects:   []string{"proj1"},
 			AuthSource: schema.AuthViaLocalPassword,
 		}
@@ -132,6 +214,7 @@ func TestUpdateUser(t *testing.T) {
 		user := &schema.User{
 			Username:   "updateuser1",
 			Name:       "Original Name",
+			Password:   "password123",
 			Roles:      []string{"user"},
 			Projects:   []string{},
 			AuthSource: schema.AuthViaLocalPassword,
@@ -163,6 +246,7 @@ func TestUpdateUser(t *testing.T) {
 		user := &schema.User{
 			Username:   "updateuser2",
 			Name:       "Same Name",
+			Password:   "password123",
 			Roles:      []string{"user"},
 			Projects:   []string{},
 			AuthSource: schema.AuthViaLocalPassword,
@@ -189,6 +273,7 @@ func TestDelUser(t *testing.T) {
 	t.Run("delete existing user", func(t *testing.T) {
 		user := &schema.User{
 			Username:   "deluser1",
+			Password:   "password123",
 			Roles:      []string{"user"},
 			Projects:   []string{},
 			AuthSource: schema.AuthViaLocalPassword,
@@ -216,18 +301,21 @@ func TestListUsers(t *testing.T) {
 
 	user1 := &schema.User{
 		Username:   "listuser1",
+		Password:   "password123",
 		Roles:      []string{"user"},
 		Projects:   []string{},
 		AuthSource: schema.AuthViaLocalPassword,
 	}
 	user2 := &schema.User{
 		Username:   "listuser2",
+		Password:   "password123",
 		Roles:      []string{"admin"},
 		Projects:   []string{},
 		AuthSource: schema.AuthViaLocalPassword,
 	}
 	user3 := &schema.User{
 		Username:   "listuser3",
+		Password:   "password123",
 		Roles:      []string{"manager"},
 		Projects:   []string{"proj1"},
 		AuthSource: schema.AuthViaLocalPassword,
@@ -286,6 +374,7 @@ func TestGetLdapUsernames(t *testing.T) {
 	}
 	localUser := &schema.User{
 		Username:   "localuser1",
+		Password:   "password123",
 		Roles:      []string{"user"},
 		Projects:   []string{},
 		AuthSource: schema.AuthViaLocalPassword,
@@ -307,14 +396,15 @@ func TestGetLdapUsernames(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestAddRole(t *testing.T) {
+func TestUpdateUserRolesAndProjects(t *testing.T) {
 	_ = setup(t)
 	r := GetUserRepository()
 	ctx := context.Background()
 
-	t.Run("add valid role", func(t *testing.T) {
+	t.Run("promote user to manager with project atomically", func(t *testing.T) {
 		user := &schema.User{
-			Username:   "roleuser1",
+			Username:   "atomicuser1",
+			Password:   "password123",
 			Roles:      []string{"user"},
 			Projects:   []string{},
 			AuthSource: schema.AuthViaLocalPassword,
@@ -323,21 +413,24 @@ func TestAddRole(t *testing.T) {
 		err := r.AddUser(user)
 		require.NoError(t, err)
 
-		err = r.AddRole(ctx, "roleuser1", "admin")
+		err = r.UpdateUserRolesAndProjects(ctx, "atomicuser1",
+			[]string{"manager"}, nil, []string{"proj1"}, nil, nil)
 		require.NoError(t, err)
 
-		retrieved, err := r.GetUser("roleuser1")
+		retrieved, err := r.GetUser("atomicuser1")
 		require.NoError(t, err)
-		assert.Contains(t, retrieved.Roles, "admin")
+		assert.Contains(t, retrieved.Roles, "manager")
 		assert.Contains(t, retrieved.Roles, "user")
+		assert.Contains(t, retrieved.Projects, "proj1")
 
-		err = r.DelUser("roleuser1")
+		err = r.DelUser("atomicuser1")
 		require.NoError(t, err)
 	})
 
-	t.Run("add duplicate role", func(t *testing.T) {
+	t.Run("add manager role without project fails atomically", func(t *testing.T) {
 		user := &schema.User{
-			Username:   "roleuser2",
+			Username:   "atomicuser2",
+			Password:   "password123",
 			Roles:      []string{"user"},
 			Projects:   []string{},
 			AuthSource: schema.AuthViaLocalPassword,
@@ -346,85 +439,24 @@ func TestAddRole(t *testing.T) {
 		err := r.AddUser(user)
 		require.NoError(t, err)
 
-		err = r.AddRole(ctx, "roleuser2", "user")
-		assert.Error(t, err, "Adding duplicate role should fail")
-		assert.Contains(t, err.Error(), "already has role")
+		err = r.UpdateUserRolesAndProjects(ctx, "atomicuser2",
+			[]string{"manager"}, nil, nil, nil, nil)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "managers require at least one project")
 
-		err = r.DelUser("roleuser2")
+		retrieved, err := r.GetUser("atomicuser2")
+		require.NoError(t, err)
+		assert.NotContains(t, retrieved.Roles, "manager")
+
+		err = r.DelUser("atomicuser2")
 		require.NoError(t, err)
 	})
 
-	t.Run("add invalid role", func(t *testing.T) {
+	t.Run("remove manager role with remaining projects fails atomically", func(t *testing.T) {
 		user := &schema.User{
-			Username:   "roleuser3",
-			Roles:      []string{"user"},
-			Projects:   []string{},
-			AuthSource: schema.AuthViaLocalPassword,
-		}
-
-		err := r.AddUser(user)
-		require.NoError(t, err)
-
-		err = r.AddRole(ctx, "roleuser3", "invalidrole")
-		assert.Error(t, err, "Adding invalid role should fail")
-		assert.Contains(t, err.Error(), "no valid option")
-
-		err = r.DelUser("roleuser3")
-		require.NoError(t, err)
-	})
-}
-
-func TestRemoveRole(t *testing.T) {
-	_ = setup(t)
-	r := GetUserRepository()
-	ctx := context.Background()
-
-	t.Run("remove existing role", func(t *testing.T) {
-		user := &schema.User{
-			Username:   "rmroleuser1",
-			Roles:      []string{"user", "admin"},
-			Projects:   []string{},
-			AuthSource: schema.AuthViaLocalPassword,
-		}
-
-		err := r.AddUser(user)
-		require.NoError(t, err)
-
-		err = r.RemoveRole(ctx, "rmroleuser1", "admin")
-		require.NoError(t, err)
-
-		retrieved, err := r.GetUser("rmroleuser1")
-		require.NoError(t, err)
-		assert.NotContains(t, retrieved.Roles, "admin")
-		assert.Contains(t, retrieved.Roles, "user")
-
-		err = r.DelUser("rmroleuser1")
-		require.NoError(t, err)
-	})
-
-	t.Run("remove non-existent role", func(t *testing.T) {
-		user := &schema.User{
-			Username:   "rmroleuser2",
-			Roles:      []string{"user"},
-			Projects:   []string{},
-			AuthSource: schema.AuthViaLocalPassword,
-		}
-
-		err := r.AddUser(user)
-		require.NoError(t, err)
-
-		err = r.RemoveRole(ctx, "rmroleuser2", "admin")
-		assert.Error(t, err, "Removing non-existent role should fail")
-		assert.Contains(t, err.Error(), "already deleted")
-
-		err = r.DelUser("rmroleuser2")
-		require.NoError(t, err)
-	})
-
-	t.Run("remove manager role with projects", func(t *testing.T) {
-		user := &schema.User{
-			Username:   "rmroleuser3",
-			Roles:      []string{"manager"},
+			Username:   "atomicuser3",
+			Password:   "password123",
+			Roles:      []string{"user", "manager"},
 			Projects:   []string{"proj1", "proj2"},
 			AuthSource: schema.AuthViaLocalPassword,
 		}
@@ -432,113 +464,51 @@ func TestRemoveRole(t *testing.T) {
 		err := r.AddUser(user)
 		require.NoError(t, err)
 
-		err = r.RemoveRole(ctx, "rmroleuser3", "manager")
-		assert.Error(t, err, "Removing manager role with projects should fail")
-		assert.Contains(t, err.Error(), "still has assigned project")
+		err = r.UpdateUserRolesAndProjects(ctx, "atomicuser3",
+			nil, []string{"manager"}, nil, nil, nil)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "only managers can have assigned projects")
 
-		err = r.DelUser("rmroleuser3")
+		retrieved, err := r.GetUser("atomicuser3")
 		require.NoError(t, err)
-	})
-}
-
-func TestAddProject(t *testing.T) {
-	_ = setup(t)
-	r := GetUserRepository()
-	ctx := context.Background()
-
-	t.Run("add project to manager", func(t *testing.T) {
-		user := &schema.User{
-			Username:   "projuser1",
-			Roles:      []string{"manager"},
-			Projects:   []string{},
-			AuthSource: schema.AuthViaLocalPassword,
-		}
-
-		err := r.AddUser(user)
-		require.NoError(t, err)
-
-		err = r.AddProject(ctx, "projuser1", "newproject")
-		require.NoError(t, err)
-
-		retrieved, err := r.GetUser("projuser1")
-		require.NoError(t, err)
-		assert.Contains(t, retrieved.Projects, "newproject")
-
-		err = r.DelUser("projuser1")
-		require.NoError(t, err)
-	})
-
-	t.Run("add project to non-manager", func(t *testing.T) {
-		user := &schema.User{
-			Username:   "projuser2",
-			Roles:      []string{"user"},
-			Projects:   []string{},
-			AuthSource: schema.AuthViaLocalPassword,
-		}
-
-		err := r.AddUser(user)
-		require.NoError(t, err)
-
-		err = r.AddProject(ctx, "projuser2", "newproject")
-		assert.Error(t, err, "Adding project to non-manager should fail")
-		assert.Contains(t, err.Error(), "not a manager")
-
-		err = r.DelUser("projuser2")
-		require.NoError(t, err)
-	})
-
-	t.Run("add duplicate project", func(t *testing.T) {
-		user := &schema.User{
-			Username:   "projuser3",
-			Roles:      []string{"manager"},
-			Projects:   []string{"existingproject"},
-			AuthSource: schema.AuthViaLocalPassword,
-		}
-
-		err := r.AddUser(user)
-		require.NoError(t, err)
-
-		err = r.AddProject(ctx, "projuser3", "existingproject")
-		assert.Error(t, err, "Adding duplicate project should fail")
-		assert.Contains(t, err.Error(), "already manages")
-
-		err = r.DelUser("projuser3")
-		require.NoError(t, err)
-	})
-}
-
-func TestRemoveProject(t *testing.T) {
-	_ = setup(t)
-	r := GetUserRepository()
-	ctx := context.Background()
-
-	t.Run("remove existing project", func(t *testing.T) {
-		user := &schema.User{
-			Username:   "rmprojuser1",
-			Roles:      []string{"manager"},
-			Projects:   []string{"proj1", "proj2"},
-			AuthSource: schema.AuthViaLocalPassword,
-		}
-
-		err := r.AddUser(user)
-		require.NoError(t, err)
-
-		err = r.RemoveProject(ctx, "rmprojuser1", "proj1")
-		require.NoError(t, err)
-
-		retrieved, err := r.GetUser("rmprojuser1")
-		require.NoError(t, err)
-		assert.NotContains(t, retrieved.Projects, "proj1")
+		assert.Contains(t, retrieved.Roles, "manager")
+		assert.Contains(t, retrieved.Projects, "proj1")
 		assert.Contains(t, retrieved.Projects, "proj2")
 
-		err = r.DelUser("rmprojuser1")
+		err = r.DelUser("atomicuser3")
 		require.NoError(t, err)
 	})
 
-	t.Run("remove non-existent project", func(t *testing.T) {
+	t.Run("remove manager role and all projects atomically succeeds", func(t *testing.T) {
 		user := &schema.User{
-			Username:   "rmprojuser2",
-			Roles:      []string{"manager"},
+			Username:   "atomicuser3b",
+			Password:   "password123",
+			Roles:      []string{"user", "manager"},
+			Projects:   []string{"proj1", "proj2"},
+			AuthSource: schema.AuthViaLocalPassword,
+		}
+
+		err := r.AddUser(user)
+		require.NoError(t, err)
+
+		err = r.UpdateUserRolesAndProjects(ctx, "atomicuser3b",
+			nil, []string{"manager"}, nil, []string{"proj1", "proj2"}, nil)
+		require.NoError(t, err)
+
+		retrieved, err := r.GetUser("atomicuser3b")
+		require.NoError(t, err)
+		assert.NotContains(t, retrieved.Roles, "manager")
+		assert.Empty(t, retrieved.Projects)
+
+		err = r.DelUser("atomicuser3b")
+		require.NoError(t, err)
+	})
+
+	t.Run("add and remove project simultaneously", func(t *testing.T) {
+		user := &schema.User{
+			Username:   "atomicuser4",
+			Password:   "password123",
+			Roles:      []string{"user", "manager"},
 			Projects:   []string{"proj1"},
 			AuthSource: schema.AuthViaLocalPassword,
 		}
@@ -546,16 +516,92 @@ func TestRemoveProject(t *testing.T) {
 		err := r.AddUser(user)
 		require.NoError(t, err)
 
-		err = r.RemoveProject(ctx, "rmprojuser2", "nonexistent")
-		assert.Error(t, err, "Removing non-existent project should fail")
+		err = r.UpdateUserRolesAndProjects(ctx, "atomicuser4",
+			nil, nil, []string{"proj2"}, []string{"proj1"}, nil)
+		require.NoError(t, err)
 
-		err = r.DelUser("rmprojuser2")
+		retrieved, err := r.GetUser("atomicuser4")
+		require.NoError(t, err)
+		assert.NotContains(t, retrieved.Projects, "proj1")
+		assert.Contains(t, retrieved.Projects, "proj2")
+
+		err = r.DelUser("atomicuser4")
 		require.NoError(t, err)
 	})
 
-	t.Run("remove project from non-manager", func(t *testing.T) {
+	t.Run("promote to manager and remove old project atomically", func(t *testing.T) {
 		user := &schema.User{
-			Username:   "rmprojuser3",
+			Username:   "atomicuser5",
+			Password:   "password123",
+			Roles:      []string{"user", "manager"},
+			Projects:   []string{"oldproj"},
+			AuthSource: schema.AuthViaLocalPassword,
+		}
+
+		err := r.AddUser(user)
+		require.NoError(t, err)
+
+		err = r.UpdateUserRolesAndProjects(ctx, "atomicuser5",
+			[]string{"admin"}, nil, []string{"newproj"}, []string{"oldproj"}, nil)
+		require.NoError(t, err)
+
+		retrieved, err := r.GetUser("atomicuser5")
+		require.NoError(t, err)
+		assert.Contains(t, retrieved.Roles, "admin")
+		assert.Contains(t, retrieved.Roles, "manager")
+		assert.NotContains(t, retrieved.Projects, "oldproj")
+		assert.Contains(t, retrieved.Projects, "newproj")
+
+		err = r.DelUser("atomicuser5")
+		require.NoError(t, err)
+	})
+
+	t.Run("empty project name rejected", func(t *testing.T) {
+		user := &schema.User{
+			Username:   "atomicuser6",
+			Password:   "password123",
+			Roles:      []string{"user", "manager"},
+			Projects:   []string{"proj1"},
+			AuthSource: schema.AuthViaLocalPassword,
+		}
+
+		err := r.AddUser(user)
+		require.NoError(t, err)
+
+		err = r.UpdateUserRolesAndProjects(ctx, "atomicuser6",
+			nil, nil, []string{""}, nil, nil)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "cannot be empty")
+
+		err = r.DelUser("atomicuser6")
+		require.NoError(t, err)
+	})
+
+	t.Run("duplicate project rejected", func(t *testing.T) {
+		user := &schema.User{
+			Username:   "atomicuser7",
+			Password:   "password123",
+			Roles:      []string{"user", "manager"},
+			Projects:   []string{"proj1"},
+			AuthSource: schema.AuthViaLocalPassword,
+		}
+
+		err := r.AddUser(user)
+		require.NoError(t, err)
+
+		err = r.UpdateUserRolesAndProjects(ctx, "atomicuser7",
+			nil, nil, []string{"proj1"}, nil, nil)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "already manages")
+
+		err = r.DelUser("atomicuser7")
+		require.NoError(t, err)
+	})
+
+	t.Run("duplicate role rejected", func(t *testing.T) {
+		user := &schema.User{
+			Username:   "atomicuser8",
+			Password:   "password123",
 			Roles:      []string{"user"},
 			Projects:   []string{},
 			AuthSource: schema.AuthViaLocalPassword,
@@ -564,11 +610,226 @@ func TestRemoveProject(t *testing.T) {
 		err := r.AddUser(user)
 		require.NoError(t, err)
 
-		err = r.RemoveProject(ctx, "rmprojuser3", "proj1")
-		assert.Error(t, err, "Removing project from non-manager should fail")
-		assert.Contains(t, err.Error(), "not a manager")
+		err = r.UpdateUserRolesAndProjects(ctx, "atomicuser8",
+			[]string{"user"}, nil, nil, nil, nil)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "already has role")
 
-		err = r.DelUser("rmprojuser3")
+		err = r.DelUser("atomicuser8")
+		require.NoError(t, err)
+	})
+
+	t.Run("update password for regular user", func(t *testing.T) {
+		user := &schema.User{
+			Username:   "atomicuser9",
+			Password:   "oldpass",
+			Roles:      []string{"user"},
+			Projects:   []string{},
+			AuthSource: schema.AuthViaLocalPassword,
+		}
+
+		err := r.AddUser(user)
+		require.NoError(t, err)
+
+		newPass := "newpassword123"
+		err = r.UpdateUserRolesAndProjects(ctx, "atomicuser9",
+			nil, nil, nil, nil, &newPass)
+		require.NoError(t, err)
+
+		retrieved, err := r.GetUser("atomicuser9")
+		require.NoError(t, err)
+		assert.NotEqual(t, "oldpass", retrieved.Password)
+		assert.NotEqual(t, "newpassword123", retrieved.Password)
+		err = bcrypt.CompareHashAndPassword([]byte(retrieved.Password), []byte("newpassword123"))
+		assert.NoError(t, err)
+
+		err = r.DelUser("atomicuser9")
+		require.NoError(t, err)
+	})
+
+	t.Run("clear password for API user succeeds", func(t *testing.T) {
+		user := &schema.User{
+			Username:   "atomicuser10",
+			Password:   "somepass",
+			Roles:      []string{"api"},
+			Projects:   []string{},
+			AuthSource: schema.AuthViaLocalPassword,
+		}
+
+		err := r.AddUser(user)
+		require.NoError(t, err)
+
+		emptyPass := ""
+		err = r.UpdateUserRolesAndProjects(ctx, "atomicuser10",
+			nil, nil, nil, nil, &emptyPass)
+		require.NoError(t, err)
+
+		retrieved, err := r.GetUser("atomicuser10")
+		require.NoError(t, err)
+		assert.Empty(t, retrieved.Password)
+
+		err = r.DelUser("atomicuser10")
+		require.NoError(t, err)
+	})
+
+	t.Run("clear password for LDAP user succeeds", func(t *testing.T) {
+		user := &schema.User{
+			Username:   "atomicuser11",
+			Password:   "somepass",
+			Roles:      []string{"user"},
+			Projects:   []string{},
+			AuthSource: schema.AuthViaLDAP,
+		}
+
+		err := r.AddUser(user)
+		require.NoError(t, err)
+
+		emptyPass := ""
+		err = r.UpdateUserRolesAndProjects(ctx, "atomicuser11",
+			nil, nil, nil, nil, &emptyPass)
+		require.NoError(t, err)
+
+		retrieved, err := r.GetUser("atomicuser11")
+		require.NoError(t, err)
+		assert.Empty(t, retrieved.Password)
+
+		err = r.DelUser("atomicuser11")
+		require.NoError(t, err)
+	})
+
+	t.Run("clear password for regular user fails", func(t *testing.T) {
+		user := &schema.User{
+			Username:   "atomicuser12",
+			Password:   "somepass",
+			Roles:      []string{"user"},
+			Projects:   []string{},
+			AuthSource: schema.AuthViaLocalPassword,
+		}
+
+		err := r.AddUser(user)
+		require.NoError(t, err)
+
+		emptyPass := ""
+		err = r.UpdateUserRolesAndProjects(ctx, "atomicuser12",
+			nil, nil, nil, nil, &emptyPass)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "only API and LDAP users are allowed to have a blank password")
+
+		retrieved, err := r.GetUser("atomicuser12")
+		require.NoError(t, err)
+		assert.NotEmpty(t, retrieved.Password)
+
+		err = r.DelUser("atomicuser12")
+		require.NoError(t, err)
+	})
+
+	t.Run("password unchanged when nil", func(t *testing.T) {
+		user := &schema.User{
+			Username:   "atomicuser13",
+			Password:   "originalpass",
+			Roles:      []string{"user", "manager"},
+			Projects:   []string{"proj1"},
+			AuthSource: schema.AuthViaLocalPassword,
+		}
+
+		err := r.AddUser(user)
+		require.NoError(t, err)
+
+		originalHash, err := r.GetUser("atomicuser13")
+		require.NoError(t, err)
+
+		err = r.UpdateUserRolesAndProjects(ctx, "atomicuser13",
+			nil, nil, []string{"proj2"}, nil, nil)
+		require.NoError(t, err)
+
+		retrieved, err := r.GetUser("atomicuser13")
+		require.NoError(t, err)
+		assert.Equal(t, originalHash.Password, retrieved.Password)
+		assert.Contains(t, retrieved.Projects, "proj2")
+
+		err = r.DelUser("atomicuser13")
+		require.NoError(t, err)
+	})
+
+	t.Run("promote to manager and set password atomically", func(t *testing.T) {
+		user := &schema.User{
+			Username:   "atomicuser14",
+			Password:   "oldpass",
+			Roles:      []string{"user"},
+			Projects:   []string{},
+			AuthSource: schema.AuthViaLocalPassword,
+		}
+
+		err := r.AddUser(user)
+		require.NoError(t, err)
+
+		newPass := "newmanagerpass"
+		err = r.UpdateUserRolesAndProjects(ctx, "atomicuser14",
+			[]string{"manager"}, nil, []string{"proj1"}, nil, &newPass)
+		require.NoError(t, err)
+
+		retrieved, err := r.GetUser("atomicuser14")
+		require.NoError(t, err)
+		assert.Contains(t, retrieved.Roles, "manager")
+		assert.Contains(t, retrieved.Projects, "proj1")
+		err = bcrypt.CompareHashAndPassword([]byte(retrieved.Password), []byte("newmanagerpass"))
+		assert.NoError(t, err)
+
+		err = r.DelUser("atomicuser14")
+		require.NoError(t, err)
+	})
+
+	t.Run("change to API role and clear password", func(t *testing.T) {
+		user := &schema.User{
+			Username:   "atomicuser15",
+			Password:   "oldpass",
+			Roles:      []string{"user"},
+			Projects:   []string{},
+			AuthSource: schema.AuthViaLocalPassword,
+		}
+
+		err := r.AddUser(user)
+		require.NoError(t, err)
+
+		emptyPass := ""
+		err = r.UpdateUserRolesAndProjects(ctx, "atomicuser15",
+			[]string{"api"}, []string{"user"}, nil, nil, &emptyPass)
+		require.NoError(t, err)
+
+		retrieved, err := r.GetUser("atomicuser15")
+		require.NoError(t, err)
+		assert.Contains(t, retrieved.Roles, "api")
+		assert.NotContains(t, retrieved.Roles, "user")
+		assert.Empty(t, retrieved.Password)
+
+		err = r.DelUser("atomicuser15")
+		require.NoError(t, err)
+	})
+
+	t.Run("demote manager and clear password fails", func(t *testing.T) {
+		user := &schema.User{
+			Username:   "atomicuser16",
+			Password:   "oldpass",
+			Roles:      []string{"user", "manager"},
+			Projects:   []string{"proj1"},
+			AuthSource: schema.AuthViaLocalPassword,
+		}
+
+		err := r.AddUser(user)
+		require.NoError(t, err)
+
+		emptyPass := ""
+		err = r.UpdateUserRolesAndProjects(ctx, "atomicuser16",
+			nil, []string{"manager"}, nil, nil, &emptyPass)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "only API and LDAP users are allowed to have a blank password")
+
+		retrieved, err := r.GetUser("atomicuser16")
+		require.NoError(t, err)
+		assert.Contains(t, retrieved.Roles, "manager")
+		assert.NotEmpty(t, retrieved.Password)
+
+		err = r.DelUser("atomicuser16")
 		require.NoError(t, err)
 	})
 }
