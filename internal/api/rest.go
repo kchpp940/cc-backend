@@ -132,12 +132,12 @@ func (api *RestAPI) MountMetricStoreAPIRoutes(r chi.Router) {
 	r.Post("/free", freeMetrics)
 	r.Post("/write", writeMetrics)
 	r.Get("/debug", debugMetrics)
-	r.Post("/healthcheck", api.updateNodeStates)
+	r.Post("/healthcheck", api.healthCheck)
 	// Same endpoints but with trailing slash
 	r.Post("/free/", freeMetrics)
 	r.Post("/write/", writeMetrics)
 	r.Get("/debug/", debugMetrics)
-	r.Post("/healthcheck/", api.updateNodeStates)
+	r.Post("/healthcheck/", api.healthCheck)
 }
 
 // MountConfigAPIRoutes registers configuration and user management endpoints.

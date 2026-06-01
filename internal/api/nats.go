@@ -6,18 +6,15 @@
 package api
 
 import (
+	"database/sql"
 	"encoding/json"
-	"maps"
 	"strings"
 	"sync"
-	"time"
 
+	"github.com/ClusterCockpit/cc-backend/internal/archiver"
 	"github.com/ClusterCockpit/cc-backend/internal/config"
 	"github.com/ClusterCockpit/cc-backend/internal/importer"
-	"github.com/ClusterCockpit/cc-backend/internal/metricdispatch"
 	"github.com/ClusterCockpit/cc-backend/internal/repository"
-	"github.com/ClusterCockpit/cc-backend/pkg/archive"
-	"github.com/ClusterCockpit/cc-backend/pkg/metricstore"
 	cclog "github.com/ClusterCockpit/cc-lib/v2/ccLogger"
 	lp "github.com/ClusterCockpit/cc-lib/v2/ccMessage"
 	"github.com/ClusterCockpit/cc-lib/v2/nats"
@@ -247,11 +244,38 @@ func (api *NatsAPI) handleStartJob(payload string) {
 		return
 	}
 
-	id, err := api.JobRepository.StartJobAtomic(&req)
+	var unlockOnce sync.Once
+	api.RepositoryMutex.Lock()
+	defer unlockOnce.Do(api.RepositoryMutex.Unlock)
+
+	jobs, err := api.JobRepository.FindAll(&req.JobID, &req.Cluster, nil)
+	if err != nil && err != sql.ErrNoRows {
+		cclog.Errorf("NATS start job: checking for duplicate failed: %v", err)
+		return
+	}
+	if err == nil {
+		for _, job := range jobs {
+			if (req.StartTime - job.StartTime) < secondsPerDay {
+				cclog.Errorf("NATS start job: job with jobId %d, cluster %s already exists (dbid: %d)",
+					req.JobID, req.Cluster, job.ID)
+				return
+			}
+		}
+	}
+
+	// When tags are present, insert directly into the job table so that the
+	// returned ID can be used with AddTagOrCreate (which queries the job table).
+	var id int64
+	if len(req.Tags) > 0 {
+		id, err = api.JobRepository.StartDirect(&req)
+	} else {
+		id, err = api.JobRepository.Start(&req)
+	}
 	if err != nil {
 		cclog.Errorf("NATS start job: insert into database failed: %v", err)
 		return
 	}
+	unlockOnce.Do(api.RepositoryMutex.Unlock)
 
 	for _, tag := range req.Tags {
 		if _, err := api.JobRepository.AddTagOrCreate(nil, id, tag.Type, tag.Name, tag.Scope); err != nil {
@@ -286,13 +310,29 @@ func (api *NatsAPI) handleStopJob(payload string) {
 		return
 	}
 
+	isCached := false
 	job, err := api.JobRepository.FindCached(req.JobID, req.Cluster, req.StartTime)
 	if err != nil {
+		// Not in cache, try main job table
 		job, err = api.JobRepository.Find(req.JobID, req.Cluster, req.StartTime)
 		if err != nil {
 			cclog.Errorf("NATS job stop: finding job failed: %v", err)
 			return
 		}
+	} else {
+		isCached = true
+	}
+
+	if job.State != schema.JobStateRunning {
+		cclog.Errorf("NATS job stop: jobId %d (id %d) on %s: job has already been stopped (state is: %s)",
+			job.JobID, job.ID, job.Cluster, job.State)
+		return
+	}
+
+	if job.StartTime > req.StopTime {
+		cclog.Errorf("NATS job stop: jobId %d (id %d) on %s: stopTime %d must be >= startTime %d",
+			job.JobID, job.ID, job.Cluster, req.StopTime, job.StartTime)
+		return
 	}
 
 	if req.State != "" && !req.State.Valid() {
@@ -303,19 +343,37 @@ func (api *NatsAPI) handleStopJob(payload string) {
 		req.State = schema.JobStateCompleted
 	}
 
-	result, err := api.JobRepository.TransitionJobState(job, req.State, req.StopTime)
-	if err != nil {
-		cclog.Errorf("NATS job stop: jobId %d (id %d) on %s: stopping job failed: %v",
-			job.JobID, job.ID, job.Cluster, err)
+	job.Duration = int32(req.StopTime - job.StartTime)
+	job.State = req.State
+	api.JobRepository.Mutex.Lock()
+	defer api.JobRepository.Mutex.Unlock()
+
+	// If the job is still in job_cache, transfer it to the job table first
+	if isCached {
+		newID, err := api.JobRepository.TransferCachedJobToMain(*job.ID)
+		if err != nil {
+			cclog.Errorf("NATS job stop: jobId %d (id %d) on %s: transferring cached job failed: %v",
+				job.JobID, *job.ID, job.Cluster, err)
+			return
+		}
+		cclog.Infof("NATS: transferred cached job to main table: old id %d -> new id %d (jobId=%d)", *job.ID, newID, job.JobID)
+		job.ID = &newID
+	}
+
+	if err := api.JobRepository.Stop(*job.ID, job.Duration, job.State, job.MonitoringStatus); err != nil {
+		cclog.Errorf("NATS job stop: jobId %d (id %d) on %s: marking job as '%s' failed: %v",
+			job.JobID, *job.ID, job.Cluster, job.State, err)
 		return
 	}
 
-	job = result.Job
-
-	cclog.Infof("NATS: stopping job (dbid: %d): cluster=%s, jobId=%d, user=%s, startTime=%d, duration=%d, state=%s",
+	cclog.Infof("NATS: archiving job (dbid: %d): cluster=%s, jobId=%d, user=%s, startTime=%d, duration=%d, state=%s",
 		*job.ID, job.Cluster, job.JobID, job.User, job.StartTime, job.Duration, job.State)
 
-	triggerArchivingIfNeeded(result, api.JobRepository)
+	if job.MonitoringStatus == schema.MonitoringStatusDisabled {
+		return
+	}
+
+	archiver.TriggerArchiving(job)
 }
 
 // processNodestateEvent extracts and processes node state data from the InfluxDB message.
@@ -336,83 +394,9 @@ func (api *NatsAPI) processNodestateEvent(msg lp.CCMessage) {
 		return
 	}
 
-	repo := repository.GetNodeRepository()
-	requestReceived := time.Now().Unix()
-
-	// Pre-compute node states; only include non-down nodes in health check
-	nodeStates := make(map[string]schema.SchedulerState, len(req.Nodes))
-	for _, node := range req.Nodes {
-		nodeStates[node.Hostname] = determineState(node.States)
-	}
-
-	// Build nodeList per subcluster for health check, skipping down nodes
-	m := make(map[string][]string)
-	metricNames := make(map[string][]string)
-	healthResults := make(map[string]metricstore.HealthCheckResult)
-
-	for _, node := range req.Nodes {
-		if nodeStates[node.Hostname] == schema.NodeStateDown {
-			continue
-		}
-		if sc, err := archive.GetSubClusterByNode(req.Cluster, node.Hostname); err == nil {
-			m[sc] = append(m[sc], node.Hostname)
-		}
-	}
-
-	for sc := range m {
-		if sc != "" {
-			metricList := archive.GetMetricConfigSubCluster(req.Cluster, sc)
-			metricNames[sc] = metricListToNames(metricList)
-		}
-	}
-
-	// Perform health check against metric store
-	healthRepo, err := metricdispatch.GetHealthCheckRepo(req.Cluster)
-	if err != nil {
-		cclog.Warnf("NATS nodestate: no metric store for cluster %s, skipping health check: %v", req.Cluster, err)
-	} else {
-		for sc, nl := range m {
-			if sc != "" {
-				if results, err := healthRepo.HealthCheck(req.Cluster, nl, metricNames[sc]); err == nil {
-					maps.Copy(healthResults, results)
-				}
-			}
-		}
-	}
-
-	updates := make([]repository.NodeStateUpdate, 0, len(req.Nodes))
-	for _, node := range req.Nodes {
-		state := nodeStates[node.Hostname]
-		var healthState schema.MonitoringState
-		var healthMetrics string
-		if state == schema.NodeStateDown {
-			healthState = schema.MonitoringStateFull
-		} else {
-			healthState = schema.MonitoringStateFailed
-			if result, ok := healthResults[node.Hostname]; ok {
-				healthState = result.State
-				healthMetrics = result.HealthMetrics
-			}
-		}
-		nodeState := schema.NodeStateDB{
-			TimeStamp:       requestReceived,
-			NodeState:       state,
-			CpusAllocated:   node.CpusAllocated,
-			MemoryAllocated: node.MemoryAllocated,
-			GpusAllocated:   node.GpusAllocated,
-			HealthState:     healthState,
-			HealthMetrics:   healthMetrics,
-			JobsRunning:     node.JobsRunning,
-		}
-		updates = append(updates, repository.NodeStateUpdate{
-			Hostname:  node.Hostname,
-			Cluster:   req.Cluster,
-			NodeState: &nodeState,
-		})
-	}
-
-	if err := repo.BatchUpdateNodeStates(updates); err != nil {
-		cclog.Errorf("NATS nodestate: batch update for cluster %s failed: %v", req.Cluster, err)
+	if err := processNodeStateUpdate(&req); err != nil {
+		cclog.Errorf("NATS nodestate: processing failed for cluster %s: %v", req.Cluster, err)
+		return
 	}
 
 	cclog.Debugf("NATS nodestate: updated %d node states for cluster %s", len(req.Nodes), req.Cluster)
