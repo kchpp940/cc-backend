@@ -7,7 +7,6 @@ package api
 
 import (
 	"bufio"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,12 +27,6 @@ import (
 	cclog "github.com/ClusterCockpit/cc-lib/v2/ccLogger"
 	"github.com/ClusterCockpit/cc-lib/v2/schema"
 	"github.com/go-chi/chi/v5"
-)
-
-const (
-	// secondsPerDay is the number of seconds in 24 hours.
-	// Used for duplicate job detection within a day window.
-	secondsPerDay = 86400
 )
 
 // StopJobAPIRequest model
@@ -245,7 +238,7 @@ func (api *RestAPI) getJobs(rw http.ResponseWriter, r *http.Request) {
 // @failure     401     {object} api.ErrorResponse          "Unauthorized"
 // @failure     403     {object} api.ErrorResponse          "Forbidden"
 // @failure     404     {object} api.ErrorResponse          "Resource not found"
-// @failure     422     {object} api.ErrorResponse          "Unprocessable Entity: finding job failed: sql: no rows in result set"
+// @failure     422     {object} api.ErrorResponse          "Unprocessable Entity"
 // @failure     500     {object} api.ErrorResponse          "Internal Server Error"
 // @security    ApiKeyAuth
 // @router      /api/jobs/{id} [get]
@@ -338,7 +331,7 @@ func (api *RestAPI) getCompleteJobByID(rw http.ResponseWriter, r *http.Request) 
 // @failure     401     {object} api.ErrorResponse          "Unauthorized"
 // @failure     403     {object} api.ErrorResponse          "Forbidden"
 // @failure     404     {object} api.ErrorResponse          "Resource not found"
-// @failure     422     {object} api.ErrorResponse          "Unprocessable Entity: finding job failed: sql: no rows in result set"
+// @failure     422     {object} api.ErrorResponse          "Unprocessable Entity"
 // @failure     500     {object} api.ErrorResponse          "Internal Server Error"
 // @security    ApiKeyAuth
 // @router      /api/jobs/{id} [post]
@@ -738,19 +731,26 @@ func (api *RestAPI) startJob(rw http.ResponseWriter, r *http.Request) {
 	defer unlockOnce.Do(api.RepositoryMutex.Unlock)
 
 	// Check if combination of (job_id, cluster_id, start_time) already exists:
-	jobs, err := api.JobRepository.FindAll(&req.JobID, &req.Cluster, nil)
-	if err != nil && err != sql.ErrNoRows {
+	// Use bidirectional time window to match jobs in both job and job_cache tables.
+	// This prevents false positives when re-reporting historical jobs with different
+	// start times, while still catching true duplicates within the tolerance window.
+	jobs, err := api.JobRepository.FindAllByTimeWindow(&req.JobID, &req.Cluster, &req.StartTime)
+	if err != nil {
 		handleError(fmt.Errorf("checking for duplicate failed: %w", err), http.StatusInternalServerError, rw)
 		return
 	}
-	if err == nil {
-		for _, job := range jobs {
-			// Check if jobs are within the same day (prevent duplicates)
-			if (req.StartTime - job.StartTime) < secondsPerDay {
-				handleError(fmt.Errorf("a job with that jobId, cluster and startTime already exists: dbid: %d, jobid: %d", *job.ID, job.JobID), http.StatusUnprocessableEntity, rw)
-				return
-			}
-		}
+	for _, job := range jobs {
+		handleError(fmt.Errorf("a job with that jobId, cluster and startTime already exists: dbid: %d, jobid: %d", *job.ID, job.JobID), http.StatusUnprocessableEntity, rw)
+		return
+	}
+	cachedJobs, err := api.JobRepository.FindAllCachedByTimeWindow(&req.JobID, &req.Cluster, &req.StartTime)
+	if err != nil {
+		handleError(fmt.Errorf("checking for cached duplicate failed: %w", err), http.StatusInternalServerError, rw)
+		return
+	}
+	for _, job := range cachedJobs {
+		handleError(fmt.Errorf("a job with that jobId, cluster and startTime already exists in cache: dbid: %d, jobid: %d", *job.ID, job.JobID), http.StatusUnprocessableEntity, rw)
+		return
 	}
 
 	// When tags are present, insert directly into the job table so that the
@@ -789,12 +789,12 @@ func (api *RestAPI) startJob(rw http.ResponseWriter, r *http.Request) {
 // stopJobByRequest godoc
 // @summary     Marks job as completed and triggers archiving
 // @tags Job add and modify
-// @description Job to stop is specified by request body. All fields are required in this case.
+// @description Job to stop is specified by request body. jobId is required; startTime is optional but required to disambiguate if multiple running jobs share the same jobId+cluster.
 // @description Returns full job resource information according to 'Job' scheme.
 // @produce     json
-// @param       request body     api.StopJobAPIRequest true "All fields required"
+// @param       request body     api.StopJobAPIRequest true "Job stop request"
 // @success     200     {object} schema.Job                 "Success message"
-// @failure     400     {object} api.ErrorResponse          "Bad Request"
+// @failure     400     {object} api.ErrorResponse          "Bad Request: ambiguous job match requires startTime"
 // @failure     401     {object} api.ErrorResponse          "Unauthorized"
 // @failure     403     {object} api.ErrorResponse          "Forbidden"
 // @failure     404     {object} api.ErrorResponse          "Resource not found"
@@ -819,16 +819,29 @@ func (api *RestAPI) stopJobByRequest(rw http.ResponseWriter, r *http.Request) {
 	}
 
 	isCached := false
-	job, err = api.JobRepository.FindCached(req.JobID, req.Cluster, req.StartTime)
-	if err != nil {
-		// Not in cache, try main job table
-		job, err = api.JobRepository.Find(req.JobID, req.Cluster, req.StartTime)
+	if req.StartTime == nil {
+		result, err := api.JobRepository.FindUniqueRunningJob(req.JobID, req.Cluster)
 		if err != nil {
-			handleError(fmt.Errorf("finding job failed: %w", err), http.StatusNotFound, rw)
+			if errors.Is(err, repository.ErrNoRunningJob) {
+				handleError(err, http.StatusNotFound, rw)
+			} else {
+				handleError(err, http.StatusBadRequest, rw)
+			}
 			return
 		}
+		job = result.Job
+		isCached = result.IsCached
 	} else {
-		isCached = true
+		job, err = api.JobRepository.FindCachedByTimeWindow(req.JobID, req.Cluster, req.StartTime)
+		if err != nil {
+			job, err = api.JobRepository.FindByTimeWindow(req.JobID, req.Cluster, req.StartTime)
+			if err != nil {
+				handleError(fmt.Errorf("finding job failed: %w", err), http.StatusNotFound, rw)
+				return
+			}
+		} else {
+			isCached = true
+		}
 	}
 
 	api.checkAndHandleStopJob(rw, job, req, isCached)
@@ -942,7 +955,7 @@ func (api *RestAPI) deleteJobByRequest(rw http.ResponseWriter, r *http.Request) 
 // @failure     401     {object} api.ErrorResponse          "Unauthorized"
 // @failure     403     {object} api.ErrorResponse          "Forbidden"
 // @failure     404     {object} api.ErrorResponse          "Resource not found"
-// @failure     422     {object} api.ErrorResponse          "Unprocessable Entity: finding job failed: sql: no rows in result set"
+// @failure     422     {object} api.ErrorResponse          "Unprocessable Entity"
 // @failure     500     {object} api.ErrorResponse          "Internal Server Error"
 // @security    ApiKeyAuth
 // @router      /api/jobs/delete_job_before/{ts} [delete]

@@ -17,6 +17,13 @@ import (
 	sq "github.com/Masterminds/squirrel"
 )
 
+const StartTimeTolerance int64 = 86400
+
+var (
+	ErrNoRunningJob      = fmt.Errorf("no running job found")
+	ErrAmbiguousJobMatch = fmt.Errorf("multiple running jobs match; startTime required to disambiguate")
+)
+
 // Find executes a SQL query to find a specific batch job.
 // The job is queried using the batch job id, the cluster name,
 // and the start time of the job in UNIX epoch time seconds.
@@ -121,6 +128,214 @@ func (r *JobRepository) FindAll(
 	}
 	cclog.Debugf("Timer FindAll %s", time.Since(start))
 	return jobs, nil
+}
+
+// FindByTimeWindow finds a job in the main job table by jobId and cluster,
+// matching startTime within a bidirectional tolerance window.
+// This handles cases where the batch system re-reports a job with a slightly
+// different startTime. It returns the closest matching job by startTime
+// or sql.ErrNoRows if no match is found.
+func (r *JobRepository) FindByTimeWindow(
+	jobID *int64,
+	cluster *string,
+	startTime *int64,
+) (*schema.Job, error) {
+	if jobID == nil {
+		return nil, fmt.Errorf("jobID cannot be nil")
+	}
+
+	q := sq.Select(jobColumns...).From("job").
+		Where("job.job_id = ?", *jobID)
+
+	if cluster != nil {
+		q = q.Where("job.cluster = ?", *cluster)
+	}
+	if startTime != nil {
+		q = q.Where("ABS(job.start_time - ?) < ?", *startTime, StartTimeTolerance)
+		q = q.OrderBy("ABS(job.start_time - " + fmt.Sprintf("%d", *startTime) + ") ASC")
+	} else {
+		q = q.OrderBy("job.id DESC")
+	}
+
+	q = q.Limit(1)
+
+	return scanJob(q.RunWith(r.stmtCache).QueryRow())
+}
+
+// FindCachedByTimeWindow finds a job in the job_cache table by jobId and cluster,
+// matching startTime within a bidirectional tolerance window.
+// It returns the closest matching cached job by startTime
+// or sql.ErrNoRows if no match is found.
+func (r *JobRepository) FindCachedByTimeWindow(
+	jobID *int64,
+	cluster *string,
+	startTime *int64,
+) (*schema.Job, error) {
+	if jobID == nil {
+		return nil, fmt.Errorf("jobID cannot be nil")
+	}
+
+	q := sq.Select(jobCacheColumns...).From("job_cache").
+		Where("job_cache.job_id = ?", *jobID)
+
+	if cluster != nil {
+		q = q.Where("job_cache.cluster = ?", *cluster)
+	}
+	if startTime != nil {
+		q = q.Where("ABS(job_cache.start_time - ?) < ?", *startTime, StartTimeTolerance)
+		q = q.OrderBy("ABS(job_cache.start_time - " + fmt.Sprintf("%d", *startTime) + ") ASC")
+	} else {
+		q = q.OrderBy("job_cache.id DESC")
+	}
+
+	q = q.Limit(1)
+
+	return scanJob(q.RunWith(r.stmtCache).QueryRow())
+}
+
+// FindAllByTimeWindow finds all jobs in the main job table by jobId and cluster,
+// matching startTime within a bidirectional tolerance window.
+// An empty slice is returned if no matching jobs are found.
+func (r *JobRepository) FindAllByTimeWindow(
+	jobID *int64,
+	cluster *string,
+	startTime *int64,
+) ([]*schema.Job, error) {
+	if jobID == nil {
+		return nil, fmt.Errorf("jobID cannot be nil")
+	}
+
+	q := sq.Select(jobColumns...).From("job").
+		Where("job.job_id = ?", *jobID)
+
+	if cluster != nil {
+		q = q.Where("job.cluster = ?", *cluster)
+	}
+	if startTime != nil {
+		q = q.Where("ABS(job.start_time - ?) < ?", *startTime, StartTimeTolerance)
+	}
+
+	rows, err := q.RunWith(r.stmtCache).Query()
+	if err != nil {
+		cclog.Errorf("Error while running FindAllByTimeWindow query for jobID=%d: %v", *jobID, err)
+		return nil, fmt.Errorf("failed to execute FindAllByTimeWindow query: %w", err)
+	}
+	defer rows.Close()
+
+	jobs := make([]*schema.Job, 0, 10)
+	for rows.Next() {
+		job, err := scanJob(rows)
+		if err != nil {
+			cclog.Warnf("Error while scanning rows in FindAllByTimeWindow: %v", err)
+			return nil, fmt.Errorf("failed to scan job row: %w", err)
+		}
+		jobs = append(jobs, job)
+	}
+	return jobs, nil
+}
+
+// FindAllCachedByTimeWindow finds all jobs in the job_cache table by jobId and cluster,
+// matching startTime within a bidirectional tolerance window.
+// An empty slice is returned if no matching jobs are found.
+func (r *JobRepository) FindAllCachedByTimeWindow(
+	jobID *int64,
+	cluster *string,
+	startTime *int64,
+) ([]*schema.Job, error) {
+	if jobID == nil {
+		return nil, fmt.Errorf("jobID cannot be nil")
+	}
+
+	q := sq.Select(jobCacheColumns...).From("job_cache").
+		Where("job_cache.job_id = ?", *jobID)
+
+	if cluster != nil {
+		q = q.Where("job_cache.cluster = ?", *cluster)
+	}
+	if startTime != nil {
+		q = q.Where("ABS(job_cache.start_time - ?) < ?", *startTime, StartTimeTolerance)
+	}
+
+	rows, err := q.RunWith(r.stmtCache).Query()
+	if err != nil {
+		cclog.Errorf("Error while running FindAllCachedByTimeWindow query for jobID=%d: %v", *jobID, err)
+		return nil, fmt.Errorf("failed to execute FindAllCachedByTimeWindow query: %w", err)
+	}
+	defer rows.Close()
+
+	jobs := make([]*schema.Job, 0, 10)
+	for rows.Next() {
+		job, err := scanJob(rows)
+		if err != nil {
+			cclog.Warnf("Error while scanning rows in FindAllCachedByTimeWindow: %v", err)
+			return nil, fmt.Errorf("failed to scan job row: %w", err)
+		}
+		jobs = append(jobs, job)
+	}
+	return jobs, nil
+}
+
+// UniqueRunningJobResult holds the result of FindUniqueRunningJob.
+type UniqueRunningJobResult struct {
+	Job      *schema.Job
+	IsCached bool
+}
+
+// FindUniqueRunningJob finds the single running job matching jobId+cluster
+// across both job_cache and job tables. It returns an error if there are
+// zero or multiple running candidates, so callers must provide startTime
+// to disambiguate.
+func (r *JobRepository) FindUniqueRunningJob(
+	jobID *int64,
+	cluster *string,
+) (*UniqueRunningJobResult, error) {
+	if jobID == nil {
+		return nil, fmt.Errorf("jobID cannot be nil")
+	}
+
+	var allRunning []*schema.Job
+	var cachedSet map[int64]struct{}
+
+	cachedCandidates, err := r.FindAllCachedByTimeWindow(jobID, cluster, nil)
+	if err != nil {
+		return nil, fmt.Errorf("checking cached jobs failed: %w", err)
+	}
+	for _, j := range cachedCandidates {
+		if j.State == schema.JobStateRunning {
+			allRunning = append(allRunning, j)
+			if j.ID != nil {
+				if cachedSet == nil {
+					cachedSet = make(map[int64]struct{})
+				}
+				cachedSet[*j.ID] = struct{}{}
+			}
+		}
+	}
+
+	mainCandidates, err := r.FindAllByTimeWindow(jobID, cluster, nil)
+	if err != nil {
+		return nil, fmt.Errorf("checking jobs failed: %w", err)
+	}
+	for _, j := range mainCandidates {
+		if j.State == schema.JobStateRunning {
+			allRunning = append(allRunning, j)
+		}
+	}
+
+	if len(allRunning) > 1 {
+		return nil, fmt.Errorf("%w: jobId=%d", ErrAmbiguousJobMatch, *jobID)
+	}
+	if len(allRunning) == 1 {
+		isCached := false
+		if allRunning[0].ID != nil {
+			if _, ok := cachedSet[*allRunning[0].ID]; ok {
+				isCached = true
+			}
+		}
+		return &UniqueRunningJobResult{Job: allRunning[0], IsCached: isCached}, nil
+	}
+
+	return nil, fmt.Errorf("%w: jobId=%d", ErrNoRunningJob, *jobID)
 }
 
 // GetJobList returns job IDs for non-running jobs.

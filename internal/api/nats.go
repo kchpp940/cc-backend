@@ -6,8 +6,8 @@
 package api
 
 import (
-	"database/sql"
 	"encoding/json"
+	"errors"
 	"maps"
 	"strings"
 	"sync"
@@ -253,19 +253,25 @@ func (api *NatsAPI) handleStartJob(payload string) {
 	api.RepositoryMutex.Lock()
 	defer unlockOnce.Do(api.RepositoryMutex.Unlock)
 
-	jobs, err := api.JobRepository.FindAll(&req.JobID, &req.Cluster, nil)
-	if err != nil && err != sql.ErrNoRows {
+	jobs, err := api.JobRepository.FindAllByTimeWindow(&req.JobID, &req.Cluster, &req.StartTime)
+	if err != nil {
 		cclog.Errorf("NATS start job: checking for duplicate failed: %v", err)
 		return
 	}
-	if err == nil {
-		for _, job := range jobs {
-			if (req.StartTime - job.StartTime) < secondsPerDay {
-				cclog.Errorf("NATS start job: job with jobId %d, cluster %s already exists (dbid: %d)",
-					req.JobID, req.Cluster, job.ID)
-				return
-			}
-		}
+	for _, job := range jobs {
+		cclog.Errorf("NATS start job: job with jobId %d, cluster %s already exists (dbid: %d)",
+			req.JobID, req.Cluster, job.ID)
+		return
+	}
+	cachedJobs, err := api.JobRepository.FindAllCachedByTimeWindow(&req.JobID, &req.Cluster, &req.StartTime)
+	if err != nil {
+		cclog.Errorf("NATS start job: checking for cached duplicate failed: %v", err)
+		return
+	}
+	for _, job := range cachedJobs {
+		cclog.Errorf("NATS start job: job with jobId %d, cluster %s already exists in cache (dbid: %d)",
+			req.JobID, req.Cluster, job.ID)
+		return
 	}
 
 	// When tags are present, insert directly into the job table so that the
@@ -316,16 +322,31 @@ func (api *NatsAPI) handleStopJob(payload string) {
 	}
 
 	isCached := false
-	job, err := api.JobRepository.FindCached(req.JobID, req.Cluster, req.StartTime)
-	if err != nil {
-		// Not in cache, try main job table
-		job, err = api.JobRepository.Find(req.JobID, req.Cluster, req.StartTime)
-		if err != nil {
-			cclog.Errorf("NATS job stop: finding job failed: %v", err)
+	var job *schema.Job
+	var err error
+	if req.StartTime == nil {
+		result, findErr := api.JobRepository.FindUniqueRunningJob(req.JobID, req.Cluster)
+		if findErr != nil {
+			if errors.Is(findErr, repository.ErrNoRunningJob) {
+				cclog.Warnf("NATS job stop: no running job found (jobId=%d)", *req.JobID)
+			} else {
+				cclog.Errorf("NATS job stop: ambiguous match (jobId=%d): %v", *req.JobID, findErr)
+			}
 			return
 		}
+		job = result.Job
+		isCached = result.IsCached
 	} else {
-		isCached = true
+		job, err = api.JobRepository.FindCachedByTimeWindow(req.JobID, req.Cluster, req.StartTime)
+		if err != nil {
+			job, err = api.JobRepository.FindByTimeWindow(req.JobID, req.Cluster, req.StartTime)
+			if err != nil {
+				cclog.Errorf("NATS job stop: finding job failed: %v", err)
+				return
+			}
+		} else {
+			isCached = true
+		}
 	}
 
 	if job.State != schema.JobStateRunning {
