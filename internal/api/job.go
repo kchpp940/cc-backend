@@ -7,14 +7,12 @@ package api
 
 import (
 	"bufio"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/ClusterCockpit/cc-backend/internal/archiver"
@@ -732,42 +730,19 @@ func (api *RestAPI) startJob(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// aquire lock to avoid race condition between API calls
-	var unlockOnce sync.Once
-	api.RepositoryMutex.Lock()
-	defer unlockOnce.Do(api.RepositoryMutex.Unlock)
-
-	// Check if combination of (job_id, cluster_id, start_time) already exists:
-	jobs, err := api.JobRepository.FindAll(&req.JobID, &req.Cluster, nil)
-	if err != nil && err != sql.ErrNoRows {
-		handleError(fmt.Errorf("checking for duplicate failed: %w", err), http.StatusInternalServerError, rw)
-		return
-	}
-	if err == nil {
-		for _, job := range jobs {
-			// Check if jobs are within the same day (prevent duplicates)
-			if (req.StartTime - job.StartTime) < secondsPerDay {
-				handleError(fmt.Errorf("a job with that jobId, cluster and startTime already exists: dbid: %d, jobid: %d", *job.ID, job.JobID), http.StatusUnprocessableEntity, rw)
-				return
-			}
-		}
-	}
-
-	// When tags are present, insert directly into the job table so that the
-	// returned ID can be used with AddTagOrCreate (which queries the job table).
-	// Jobs without tags use the cache path as before.
-	var id int64
-	if len(req.Tags) > 0 {
-		id, err = api.JobRepository.StartDirect(&req)
-	} else {
-		id, err = api.JobRepository.Start(&req)
-	}
+	id, err := api.JobRepository.StartJobAtomic(&req)
 	if err != nil {
+		if errors.Is(err, repository.ErrDuplicateJob) {
+			handleError(err, http.StatusUnprocessableEntity, rw)
+			return
+		}
+		if errors.Is(err, repository.ErrInvalidState) {
+			handleError(err, http.StatusUnprocessableEntity, rw)
+			return
+		}
 		handleError(fmt.Errorf("insert into database failed: %w", err), http.StatusInternalServerError, rw)
 		return
 	}
-	// unlock here, adding Tags can be async
-	unlockOnce.Do(api.RepositoryMutex.Unlock)
 
 	for _, tag := range req.Tags {
 		if _, err := api.JobRepository.AddTagOrCreate(repository.GetUserFromContext(r.Context()), id, tag.Type, tag.Name, tag.Scope); err != nil {
@@ -991,17 +966,6 @@ func (api *RestAPI) deleteJobBefore(rw http.ResponseWriter, r *http.Request) {
 }
 
 func (api *RestAPI) checkAndHandleStopJob(rw http.ResponseWriter, job *schema.Job, req StopJobAPIRequest, isCached bool) {
-	// Sanity checks
-	if job.State != schema.JobStateRunning {
-		handleError(fmt.Errorf("jobId %d (id %d) on %s : job has already been stopped (state is: %s)", job.JobID, *job.ID, job.Cluster, job.State), http.StatusUnprocessableEntity, rw)
-		return
-	}
-
-	if job.StartTime > req.StopTime {
-		handleError(fmt.Errorf("jobId %d (id %d) on %s : stopTime %d must be larger/equal than startTime %d", job.JobID, *job.ID, job.Cluster, req.StopTime, job.StartTime), http.StatusBadRequest, rw)
-		return
-	}
-
 	if req.State != "" && !req.State.Valid() {
 		handleError(fmt.Errorf("jobId %d (id %d) on %s : invalid requested job state: %#v", job.JobID, *job.ID, job.Cluster, req.State), http.StatusBadRequest, rw)
 		return
@@ -1009,47 +973,50 @@ func (api *RestAPI) checkAndHandleStopJob(rw http.ResponseWriter, job *schema.Jo
 		req.State = schema.JobStateCompleted
 	}
 
-	// Mark job as stopped in the database (update state and duration)
-	job.Duration = int32(req.StopTime - job.StartTime)
-	job.State = req.State
-	api.JobRepository.Mutex.Lock()
-	defer api.JobRepository.Mutex.Unlock()
-
-	// If the job is still in job_cache, transfer it to the job table first
-	// so that job.ID always points to the job table for downstream code
-	if isCached {
-		newID, err := api.JobRepository.TransferCachedJobToMain(*job.ID)
-		if err != nil {
-			handleError(fmt.Errorf("jobId %d (id %d) on %s : transferring cached job failed: %w", job.JobID, *job.ID, job.Cluster, err), http.StatusInternalServerError, rw)
+	result, err := api.JobRepository.TransitionJobState(job, req.State, req.StopTime)
+	if err != nil {
+		if errors.Is(err, repository.ErrAlreadyStopped) {
+			handleError(err, http.StatusUnprocessableEntity, rw)
 			return
 		}
-		cclog.Infof("transferred cached job to main table: old id %d -> new id %d (jobId=%d)", *job.ID, newID, job.JobID)
-		job.ID = &newID
-	}
-
-	if err := api.JobRepository.Stop(*job.ID, job.Duration, job.State, job.MonitoringStatus); err != nil {
-		handleError(fmt.Errorf("jobId %d (id %d) on %s : marking job as '%s' (duration: %d) in DB failed: %w", job.JobID, *job.ID, job.Cluster, job.State, job.Duration, err), http.StatusInternalServerError, rw)
+		if errors.Is(err, repository.ErrInvalidStopTime) {
+			handleError(err, http.StatusBadRequest, rw)
+			return
+		}
+		if errors.Is(err, repository.ErrJobNotFound) {
+			handleError(err, http.StatusNotFound, rw)
+			return
+		}
+		handleError(fmt.Errorf("jobId %d (id %d) on %s : stopping job failed: %w", job.JobID, *job.ID, job.Cluster, err), http.StatusInternalServerError, rw)
 		return
 	}
 
-	cclog.Infof("archiving job... (dbid: %d): cluster=%s, jobId=%d, user=%s, startTime=%d, duration=%d, state=%s", *job.ID, job.Cluster, job.JobID, job.User, job.StartTime, job.Duration, job.State)
+	job = result.Job
 
-	// Send a response (with status OK). This means that errors that happen from here on forward
-	// can *NOT* be communicated to the client. If reading from a MetricDataRepository or
-	// writing to the filesystem fails, the client will not know.
+	cclog.Infof("stopping job (dbid: %d): cluster=%s, jobId=%d, user=%s, startTime=%d, duration=%d, state=%s", *job.ID, job.Cluster, job.JobID, job.User, job.StartTime, job.Duration, job.State)
+
 	rw.Header().Add("Content-Type", "application/json")
 	rw.WriteHeader(http.StatusOK)
 	if err := json.NewEncoder(rw).Encode(job); err != nil {
 		cclog.Errorf("Failed to encode job response: %v", err)
 	}
 
-	// Monitoring is disabled...
-	if job.MonitoringStatus == schema.MonitoringStatusDisabled {
+	triggerArchivingIfNeeded(result, api.JobRepository)
+}
+
+func triggerArchivingIfNeeded(result *repository.StopJobResult, repo *repository.JobRepository) {
+	if !result.NeedsArchiving {
 		return
 	}
 
-	// Trigger async archiving
-	archiver.TriggerArchiving(job)
+	job := result.Job
+	cclog.Infof("archiving job... (dbid: %d): cluster=%s, jobId=%d, user=%s", *job.ID, job.Cluster, job.JobID, job.User)
+	if err := archiver.TriggerArchiving(job); err != nil {
+		cclog.Errorf("archiving job (dbid: %d) failed to enqueue: %s", *job.ID, err.Error())
+		if markErr := repo.UpdateMonitoringStatusAtomic(*job.ID, schema.MonitoringStatusRunningOrArchiving, schema.MonitoringStatusArchivingFailed); markErr != nil {
+			cclog.Errorf("archiving job (dbid: %d) failed to mark monitoring status as ArchivingFailed: %s", *job.ID, markErr.Error())
+		}
+	}
 }
 
 func (api *RestAPI) getJobMetrics(rw http.ResponseWriter, r *http.Request) {

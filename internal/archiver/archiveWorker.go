@@ -127,7 +127,9 @@ func archivingWorker() {
 			// will fail if job meta not in repository
 			if _, err := jobRepo.FetchMetadata(job); err != nil {
 				cclog.Errorf("archiving job (dbid: %d) failed at check metadata step: %s", *job.ID, err.Error())
-				jobRepo.UpdateMonitoringStatus(*job.ID, schema.MonitoringStatusArchivingFailed)
+				if err := jobRepo.UpdateMonitoringStatusAtomic(*job.ID, schema.MonitoringStatusRunningOrArchiving, schema.MonitoringStatusArchivingFailed); err != nil {
+					cclog.Warnf("archiving job (dbid: %d) failed to update monitoring status to failed: %s", *job.ID, err.Error())
+				}
 				archivePending.Done()
 				continue
 			}
@@ -137,27 +139,46 @@ func archivingWorker() {
 			jobMeta, err := ArchiveJob(job, shutdownCtx)
 			if err != nil {
 				cclog.Errorf("archiving job (dbid: %d) failed at archiving job step: %s", *job.ID, err.Error())
-				jobRepo.UpdateMonitoringStatus(*job.ID, schema.MonitoringStatusArchivingFailed)
+				if err := jobRepo.UpdateMonitoringStatusAtomic(*job.ID, schema.MonitoringStatusRunningOrArchiving, schema.MonitoringStatusArchivingFailed); err != nil {
+					cclog.Warnf("archiving job (dbid: %d) failed to update monitoring status to failed: %s", *job.ID, err.Error())
+				}
 				archivePending.Done()
 				continue
 			}
 
-			stmt := sq.Update("job").Where("job.id = ?", job.ID)
+			stmt := sq.Update("job").
+				Where(sq.Eq{
+					"job.id":                 job.ID,
+					"job.monitoring_status":  schema.MonitoringStatusRunningOrArchiving,
+				})
 
 			if stmt, err = jobRepo.UpdateFootprint(stmt, jobMeta); err != nil {
 				cclog.Errorf("archiving job (dbid: %d) failed at update Footprint step: %s", *job.ID, err.Error())
+				if err := jobRepo.UpdateMonitoringStatusAtomic(*job.ID, schema.MonitoringStatusRunningOrArchiving, schema.MonitoringStatusArchivingFailed); err != nil {
+					cclog.Warnf("archiving job (dbid: %d) failed to update monitoring status to failed: %s", *job.ID, err.Error())
+				}
 				archivePending.Done()
 				continue
 			}
 			if stmt, err = jobRepo.UpdateEnergy(stmt, jobMeta); err != nil {
 				cclog.Errorf("archiving job (dbid: %d) failed at update Energy step: %s", *job.ID, err.Error())
+				if err := jobRepo.UpdateMonitoringStatusAtomic(*job.ID, schema.MonitoringStatusRunningOrArchiving, schema.MonitoringStatusArchivingFailed); err != nil {
+					cclog.Warnf("archiving job (dbid: %d) failed to update monitoring status to failed: %s", *job.ID, err.Error())
+				}
 				archivePending.Done()
 				continue
 			}
 			// Update the jobs database entry one last time:
 			stmt = jobRepo.MarkArchived(stmt, schema.MonitoringStatusArchivingSuccessful)
-			if err := jobRepo.Execute(stmt); err != nil {
+			result, err := stmt.RunWith(jobRepo.DB).Exec()
+			if err != nil {
 				cclog.Errorf("archiving job (dbid: %d) failed at db execute: %s", *job.ID, err.Error())
+				archivePending.Done()
+				continue
+			}
+			rowsAffected, _ := result.RowsAffected()
+			if rowsAffected == 0 {
+				cclog.Warnf("archiving job (dbid: %d) no rows affected - monitoring status may have changed concurrently", *job.ID)
 				archivePending.Done()
 				continue
 			}
@@ -177,20 +198,26 @@ func archivingWorker() {
 //
 // The function:
 //  1. Increments the pending job counter (WaitGroup)
-//  2. Sends the job to the archiving channel (buffered, capacity 128)
-//  3. Returns immediately (non-blocking unless channel is full)
+//  2. Attempts to send the job to the archiving channel (non-blocking)
+//  3. Returns an error if the channel is full or the archiver has not been started
 //
 // The actual archiving is performed asynchronously by the worker goroutine.
 // Upon completion, the worker will decrement the pending counter.
 //
-// Panics if Start() has not been called first.
-func TriggerArchiving(job *schema.Job) {
+// Returns an error if the archiver has not been started or the channel is full.
+func TriggerArchiving(job *schema.Job) error {
 	if archiveChannel == nil {
-		cclog.Fatal("Cannot archive without archiving channel. Did you Start the archiver?")
+		return fmt.Errorf("cannot archive without archiving channel: archiver not started")
 	}
 
 	archivePending.Add(1)
-	archiveChannel <- job
+	select {
+	case archiveChannel <- job:
+		return nil
+	default:
+		archivePending.Done()
+		return fmt.Errorf("archiving channel is full (capacity %d), cannot enqueue job (dbid: %d)", cap(archiveChannel), *job.ID)
+	}
 }
 
 // Shutdown performs a graceful shutdown of the archiver with a configurable timeout.

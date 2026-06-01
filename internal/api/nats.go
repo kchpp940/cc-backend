@@ -6,14 +6,12 @@
 package api
 
 import (
-	"database/sql"
 	"encoding/json"
 	"maps"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/ClusterCockpit/cc-backend/internal/archiver"
 	"github.com/ClusterCockpit/cc-backend/internal/config"
 	"github.com/ClusterCockpit/cc-backend/internal/importer"
 	"github.com/ClusterCockpit/cc-backend/internal/metricdispatch"
@@ -249,38 +247,11 @@ func (api *NatsAPI) handleStartJob(payload string) {
 		return
 	}
 
-	var unlockOnce sync.Once
-	api.RepositoryMutex.Lock()
-	defer unlockOnce.Do(api.RepositoryMutex.Unlock)
-
-	jobs, err := api.JobRepository.FindAll(&req.JobID, &req.Cluster, nil)
-	if err != nil && err != sql.ErrNoRows {
-		cclog.Errorf("NATS start job: checking for duplicate failed: %v", err)
-		return
-	}
-	if err == nil {
-		for _, job := range jobs {
-			if (req.StartTime - job.StartTime) < secondsPerDay {
-				cclog.Errorf("NATS start job: job with jobId %d, cluster %s already exists (dbid: %d)",
-					req.JobID, req.Cluster, job.ID)
-				return
-			}
-		}
-	}
-
-	// When tags are present, insert directly into the job table so that the
-	// returned ID can be used with AddTagOrCreate (which queries the job table).
-	var id int64
-	if len(req.Tags) > 0 {
-		id, err = api.JobRepository.StartDirect(&req)
-	} else {
-		id, err = api.JobRepository.Start(&req)
-	}
+	id, err := api.JobRepository.StartJobAtomic(&req)
 	if err != nil {
 		cclog.Errorf("NATS start job: insert into database failed: %v", err)
 		return
 	}
-	unlockOnce.Do(api.RepositoryMutex.Unlock)
 
 	for _, tag := range req.Tags {
 		if _, err := api.JobRepository.AddTagOrCreate(nil, id, tag.Type, tag.Name, tag.Scope); err != nil {
@@ -315,29 +286,13 @@ func (api *NatsAPI) handleStopJob(payload string) {
 		return
 	}
 
-	isCached := false
 	job, err := api.JobRepository.FindCached(req.JobID, req.Cluster, req.StartTime)
 	if err != nil {
-		// Not in cache, try main job table
 		job, err = api.JobRepository.Find(req.JobID, req.Cluster, req.StartTime)
 		if err != nil {
 			cclog.Errorf("NATS job stop: finding job failed: %v", err)
 			return
 		}
-	} else {
-		isCached = true
-	}
-
-	if job.State != schema.JobStateRunning {
-		cclog.Errorf("NATS job stop: jobId %d (id %d) on %s: job has already been stopped (state is: %s)",
-			job.JobID, job.ID, job.Cluster, job.State)
-		return
-	}
-
-	if job.StartTime > req.StopTime {
-		cclog.Errorf("NATS job stop: jobId %d (id %d) on %s: stopTime %d must be >= startTime %d",
-			job.JobID, job.ID, job.Cluster, req.StopTime, job.StartTime)
-		return
 	}
 
 	if req.State != "" && !req.State.Valid() {
@@ -348,37 +303,19 @@ func (api *NatsAPI) handleStopJob(payload string) {
 		req.State = schema.JobStateCompleted
 	}
 
-	job.Duration = int32(req.StopTime - job.StartTime)
-	job.State = req.State
-	api.JobRepository.Mutex.Lock()
-	defer api.JobRepository.Mutex.Unlock()
-
-	// If the job is still in job_cache, transfer it to the job table first
-	if isCached {
-		newID, err := api.JobRepository.TransferCachedJobToMain(*job.ID)
-		if err != nil {
-			cclog.Errorf("NATS job stop: jobId %d (id %d) on %s: transferring cached job failed: %v",
-				job.JobID, *job.ID, job.Cluster, err)
-			return
-		}
-		cclog.Infof("NATS: transferred cached job to main table: old id %d -> new id %d (jobId=%d)", *job.ID, newID, job.JobID)
-		job.ID = &newID
-	}
-
-	if err := api.JobRepository.Stop(*job.ID, job.Duration, job.State, job.MonitoringStatus); err != nil {
-		cclog.Errorf("NATS job stop: jobId %d (id %d) on %s: marking job as '%s' failed: %v",
-			job.JobID, *job.ID, job.Cluster, job.State, err)
+	result, err := api.JobRepository.TransitionJobState(job, req.State, req.StopTime)
+	if err != nil {
+		cclog.Errorf("NATS job stop: jobId %d (id %d) on %s: stopping job failed: %v",
+			job.JobID, job.ID, job.Cluster, err)
 		return
 	}
 
-	cclog.Infof("NATS: archiving job (dbid: %d): cluster=%s, jobId=%d, user=%s, startTime=%d, duration=%d, state=%s",
+	job = result.Job
+
+	cclog.Infof("NATS: stopping job (dbid: %d): cluster=%s, jobId=%d, user=%s, startTime=%d, duration=%d, state=%s",
 		*job.ID, job.Cluster, job.JobID, job.User, job.StartTime, job.Duration, job.State)
 
-	if job.MonitoringStatus == schema.MonitoringStatusDisabled {
-		return
-	}
-
-	archiver.TriggerArchiving(job)
+	triggerArchivingIfNeeded(result, api.JobRepository)
 }
 
 // processNodestateEvent extracts and processes node state data from the InfluxDB message.

@@ -132,37 +132,6 @@ func (r *UserRepository) GetLdapUsernames() ([]string, error) {
 // Required fields: Username, Roles
 // Optional fields: Name, Email, Password, Projects, AuthSource
 func (r *UserRepository) AddUser(user *schema.User) error {
-	hasAPIRole := false
-	hasManagerRole := false
-	for _, role := range user.Roles {
-		if role == schema.GetRoleString(schema.RoleAPI) {
-			hasAPIRole = true
-		}
-		if role == schema.GetRoleString(schema.RoleManager) {
-			hasManagerRole = true
-		}
-	}
-
-	if user.Password == "" && !hasAPIRole && user.AuthSource != schema.AuthViaLDAP {
-		return fmt.Errorf("only API and LDAP users are allowed to have a blank password")
-	}
-
-	cleanProjects := make([]string, 0, len(user.Projects))
-	for _, p := range user.Projects {
-		if p != "" {
-			cleanProjects = append(cleanProjects, p)
-		}
-	}
-	user.Projects = cleanProjects
-
-	if hasManagerRole && len(user.Projects) == 0 {
-		return fmt.Errorf("managers require at least one project")
-	}
-
-	if !hasManagerRole && len(user.Projects) > 0 {
-		return fmt.Errorf("only managers can have assigned projects")
-	}
-
 	rolesJSON, _ := json.Marshal(user.Roles)
 	projectsJSON, _ := json.Marshal(user.Projects)
 
@@ -329,174 +298,6 @@ func (r *UserRepository) UpdateUser(dbUser *schema.User, user *schema.User) erro
 	return nil
 }
 
-// UpdateUserRolesAndProjects atomically updates a user's password, roles and projects.
-// It computes the target state from the requested add/remove operations,
-// validates the final state as a whole (using the same rules as AddUser),
-// then writes all fields in one pass.
-//
-// Pass nil for password to leave it unchanged; pass a pointer to an empty
-// string to clear it (only valid for API and LDAP users).
-//
-// Validation rules applied to the final state (identical to AddUser):
-//   - Password can be blank only for API and LDAP users
-//   - Manager role requires at least one project
-//   - Non-manager users cannot have assigned projects
-//   - Duplicate roles and projects are rejected
-//   - Empty project names are rejected
-func (r *UserRepository) UpdateUserRolesAndProjects(
-	ctx context.Context,
-	username string,
-	addRoles []string,
-	removeRoles []string,
-	addProjects []string,
-	removeProjects []string,
-	password *string,
-) error {
-	user, err := r.GetUser(username)
-	if err != nil {
-		cclog.Warnf("Could not load user '%s'", username)
-		return err
-	}
-
-	newRoles := make([]string, len(user.Roles))
-	copy(newRoles, user.Roles)
-
-	for _, role := range addRoles {
-		normalized := strings.ToLower(role)
-		_, valid := user.HasValidRole(normalized)
-		if !valid {
-			return fmt.Errorf("supplied role is no valid option: %v", normalized)
-		}
-		for _, existing := range newRoles {
-			if existing == normalized {
-				return fmt.Errorf("user %v already has role %v", username, normalized)
-			}
-		}
-		newRoles = append(newRoles, normalized)
-	}
-
-	for _, role := range removeRoles {
-		normalized := strings.ToLower(role)
-		_, valid := user.HasValidRole(normalized)
-		if !valid {
-			return fmt.Errorf("supplied role is no valid option: %v", normalized)
-		}
-		found := false
-		filtered := make([]string, 0, len(newRoles))
-		for _, r := range newRoles {
-			if r == normalized {
-				found = true
-			} else {
-				filtered = append(filtered, r)
-			}
-		}
-		if !found {
-			return fmt.Errorf("role already deleted for user '%v': %v", username, normalized)
-		}
-		newRoles = filtered
-	}
-
-	newProjects := make([]string, len(user.Projects))
-	copy(newProjects, user.Projects)
-
-	for _, proj := range addProjects {
-		if proj == "" {
-			return fmt.Errorf("project name cannot be empty")
-		}
-		for _, existing := range newProjects {
-			if existing == proj {
-				return fmt.Errorf("user '%s' already manages project '%s'", username, proj)
-			}
-		}
-		newProjects = append(newProjects, proj)
-	}
-
-	for _, proj := range removeProjects {
-		if proj == "" {
-			return fmt.Errorf("project name cannot be empty")
-		}
-		found := false
-		filtered := make([]string, 0, len(newProjects))
-		for _, p := range newProjects {
-			if p == proj {
-				found = true
-			} else {
-				filtered = append(filtered, p)
-			}
-		}
-		if !found {
-			return fmt.Errorf("user '%s': Cannot remove project '%s' - Does not match", username, proj)
-		}
-		newProjects = filtered
-	}
-
-	newPassword := user.Password
-	if password != nil {
-		newPassword = *password
-	}
-
-	hasAPIRole := false
-	hasManagerRole := false
-	for _, role := range newRoles {
-		if role == schema.GetRoleString(schema.RoleAPI) {
-			hasAPIRole = true
-		}
-		if role == schema.GetRoleString(schema.RoleManager) {
-			hasManagerRole = true
-		}
-	}
-
-	if newPassword == "" && !hasAPIRole && user.AuthSource != schema.AuthViaLDAP {
-		return fmt.Errorf("only API and LDAP users are allowed to have a blank password")
-	}
-
-	cleanProjects := make([]string, 0, len(newProjects))
-	for _, p := range newProjects {
-		if p != "" {
-			cleanProjects = append(cleanProjects, p)
-		}
-	}
-	newProjects = cleanProjects
-
-	if hasManagerRole && len(newProjects) == 0 {
-		return fmt.Errorf("managers require at least one project")
-	}
-
-	if !hasManagerRole && len(newProjects) > 0 {
-		return fmt.Errorf("only managers can have assigned projects")
-	}
-
-	rolesJSON, _ := json.Marshal(newRoles)
-	projectsJSON, _ := json.Marshal(newProjects)
-
-	update := sq.Update("hpc_user").
-		Set("roles", rolesJSON).
-		Set("projects", projectsJSON).
-		Where("hpc_user.username = ?", username)
-
-	if password != nil {
-		if *password == "" {
-			update = update.Set("password", "")
-		} else {
-			hashed, err := bcrypt.GenerateFromPassword([]byte(*password), bcrypt.DefaultCost)
-			if err != nil {
-				cclog.Error("Error while encrypting user password")
-				return err
-			}
-			update = update.Set("password", string(hashed))
-		}
-	}
-
-	if _, err := update.RunWith(r.DB).Exec(); err != nil {
-		cclog.Errorf("Error while updating user '%s'", username)
-		return err
-	}
-
-	cclog.Infof("Updated user %s: roles=%s, projects=%s, password_changed=%v",
-		username, rolesJSON, projectsJSON, password != nil)
-	return nil
-}
-
 func (r *UserRepository) DelUser(username string) error {
 	_, err := r.DB.Exec(`DELETE FROM hpc_user WHERE hpc_user.username = ?`, username)
 	if err != nil {
@@ -547,11 +348,15 @@ func (r *UserRepository) ListUsers(specialsOnly bool) ([]*schema.User, error) {
 	return users, nil
 }
 
-// addRole adds a single role to a user's role list.
-// This is an internal helper used only by UpdateUserRolesAndProjects.
-// All cross-field validation (manager/project consistency) is handled
-// by the atomic update method, not here.
-func (r *UserRepository) addRole(
+// AddRole adds a role to a user's role list.
+// Role string is automatically lowercased.
+// Valid roles: admin, support, manager, api, user
+//
+// Returns error if:
+//   - User doesn't exist
+//   - Role is invalid
+//   - User already has the role
+func (r *UserRepository) AddRole(
 	ctx context.Context,
 	username string,
 	queryrole string,
@@ -580,11 +385,12 @@ func (r *UserRepository) addRole(
 	return nil
 }
 
-// removeRole removes a role from a user's role list.
-// This is an internal helper used only by UpdateUserRolesAndProjects.
-// All cross-field validation (manager/project consistency) is handled
-// by the atomic update method, not here.
-func (r *UserRepository) removeRole(ctx context.Context, username string, queryrole string) error {
+// RemoveRole removes a role from a user's role list.
+//
+// Special rules:
+//   - Cannot remove "manager" role while user has assigned projects
+//   - Must remove all projects first before removing manager role
+func (r *UserRepository) RemoveRole(ctx context.Context, username string, queryrole string) error {
 	oldRole := strings.ToLower(queryrole)
 	user, err := r.GetUser(username)
 	if err != nil {
@@ -601,10 +407,14 @@ func (r *UserRepository) removeRole(ctx context.Context, username string, queryr
 		return fmt.Errorf("role already deleted for user '%v': %v", username, oldRole)
 	}
 
+	if oldRole == schema.GetRoleString(schema.RoleManager) && len(user.Projects) != 0 {
+		return fmt.Errorf("cannot remove role 'manager' while user %s still has assigned project(s) : %v", username, user.Projects)
+	}
+
 	var newroles []string
 	for _, r := range user.Roles {
 		if r != oldRole {
-			newroles = append(newroles, r)
+			newroles = append(newroles, r) // Append all roles not matching requested to be deleted role
 		}
 	}
 
@@ -613,15 +423,16 @@ func (r *UserRepository) removeRole(ctx context.Context, username string, queryr
 		cclog.Errorf("Error while removing role for user '%s'", user.Username)
 		return err
 	}
-
 	return nil
 }
 
-// addProject assigns a project to a user.
-// This is an internal helper used only by UpdateUserRolesAndProjects.
-// All cross-field validation (manager/project consistency) is handled
-// by the atomic update method, not here.
-func (r *UserRepository) addProject(
+// AddProject assigns a project to a manager user.
+// Only users with the "manager" role can have assigned projects.
+//
+// Returns error if:
+//   - User doesn't have manager role
+//   - User already manages the project
+func (r *UserRepository) AddProject(
 	ctx context.Context,
 	username string,
 	project string,
@@ -631,8 +442,8 @@ func (r *UserRepository) addProject(
 		return err
 	}
 
-	if project == "" {
-		return fmt.Errorf("project name cannot be empty")
+	if !user.HasRole(schema.RoleManager) {
+		return fmt.Errorf("user '%s' is not a manager", username)
 	}
 
 	if user.HasProject(project) {
@@ -647,42 +458,44 @@ func (r *UserRepository) addProject(
 	return nil
 }
 
-// removeProject removes a project from a user's project list.
-// This is an internal helper used only by UpdateUserRolesAndProjects.
-// All cross-field validation (manager/project consistency) is handled
-// by the atomic update method, not here.
-func (r *UserRepository) removeProject(ctx context.Context, username string, project string) error {
+func (r *UserRepository) RemoveProject(ctx context.Context, username string, project string) error {
 	user, err := r.GetUser(username)
 	if err != nil {
 		return err
 	}
 
-	if project == "" {
-		return fmt.Errorf("project name cannot be empty")
+	if !user.HasRole(schema.RoleManager) {
+		return fmt.Errorf("user '%#v' is not a manager", username)
 	}
 
 	if !user.HasProject(project) {
-		return fmt.Errorf("user '%s': Cannot remove project '%s' - Does not match", username, project)
+		return fmt.Errorf("user '%#v': Cannot remove project '%#v' - Does not match", username, project)
 	}
 
+	var exists bool
 	var newprojects []string
 	for _, p := range user.Projects {
 		if p != project {
-			newprojects = append(newprojects, p)
+			newprojects = append(newprojects, p) // Append all projects not matching requested to be deleted project
+		} else {
+			exists = true
 		}
 	}
 
-	var result any
-	if len(newprojects) == 0 {
-		result = "[]"
+	if exists {
+		var result any
+		if len(newprojects) == 0 {
+			result = "[]"
+		} else {
+			result, _ = json.Marshal(newprojects)
+		}
+		if _, err := sq.Update("hpc_user").Set("projects", result).Where("hpc_user.username = ?", username).RunWith(r.DB).Exec(); err != nil {
+			return err
+		}
+		return nil
 	} else {
-		result, _ = json.Marshal(newprojects)
+		return fmt.Errorf("user %s already does not manage project %s", username, project)
 	}
-	if _, err := sq.Update("hpc_user").Set("projects", result).Where("hpc_user.username = ?", username).RunWith(r.DB).Exec(); err != nil {
-		return err
-	}
-
-	return nil
 }
 
 type ContextKey string

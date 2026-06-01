@@ -59,16 +59,15 @@ func (api *RestAPI) getUsers(rw http.ResponseWriter, r *http.Request) {
 }
 
 // updateUser godoc
-// @summary     Update user password, roles and projects
+// @summary     Update user roles and projects
 // @tags User
-// @description Allows admins to update password, add/remove roles and projects for a user
+// @description Allows admins to add/remove roles and projects for a user
 // @produce     plain
 // @param       id          path   string  true  "Username"
 // @param       add-role    formData string false "Role to add"
 // @param       remove-role formData string false "Role to remove"
 // @param       add-project formData string false "Project to add"
 // @param       remove-project formData string false "Project to remove"
-// @param       password    formData string false "Password (blank allowed only for API/LDAP users)"
 // @success     200     {string} string "Success message"
 // @failure     403     {object} api.ErrorResponse "Forbidden"
 // @failure     422     {object} api.ErrorResponse "Unprocessable Entity"
@@ -82,60 +81,49 @@ func (api *RestAPI) updateUser(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Get Values
 	newrole := r.FormValue("add-role")
 	delrole := r.FormValue("remove-role")
 	newproj := r.FormValue("add-project")
 	delproj := r.FormValue("remove-project")
 
-	var passwordPtr *string
-	if r.Method == http.MethodPost {
-		if err := r.ParseMultipartForm(32 << 20); err != nil && err != http.ErrNotMultipart {
-			if err := r.ParseForm(); err != nil {
-				handleError(fmt.Errorf("failed to parse form: %w", err), http.StatusBadRequest, rw)
-				return
-			}
-		}
-	}
-	if _, exists := r.PostForm["password"]; exists {
-		pw := r.FormValue("password")
-		passwordPtr = &pw
-	}
-
 	rw.Header().Set("Content-Type", "application/json")
 
-	if newrole == "" && delrole == "" && newproj == "" && delproj == "" && passwordPtr == nil {
-		handleError(fmt.Errorf("no operation specified: must provide add-role, remove-role, add-project, remove-project, or password"), http.StatusBadRequest, rw)
-		return
-	}
-
-	var addRoles, removeRoles []string
-	var addProjects, removeProjects []string
-
+	// Handle role updates
 	if newrole != "" {
-		addRoles = append(addRoles, newrole)
-	}
-	if delrole != "" {
-		removeRoles = append(removeRoles, delrole)
-	}
-	if newproj != "" {
-		addProjects = append(addProjects, newproj)
-	}
-	if delproj != "" {
-		removeProjects = append(removeProjects, delproj)
-	}
-
-	if err := repository.GetUserRepository().UpdateUserRolesAndProjects(
-		r.Context(), chi.URLParam(r, "id"),
-		addRoles, removeRoles, addProjects, removeProjects,
-		passwordPtr,
-	); err != nil {
-		handleError(fmt.Errorf("updating user failed: %w", err), http.StatusUnprocessableEntity, rw)
-		return
-	}
-
-	resp := DefaultAPIResponse{Message: "Update Success"}
-	if err := json.NewEncoder(rw).Encode(resp); err != nil {
-		cclog.Errorf("Failed to encode response: %v", err)
+		if err := repository.GetUserRepository().AddRole(r.Context(), chi.URLParam(r, "id"), newrole); err != nil {
+			handleError(fmt.Errorf("adding role failed: %w", err), http.StatusUnprocessableEntity, rw)
+			return
+		}
+		if err := json.NewEncoder(rw).Encode(DefaultAPIResponse{Message: "Add Role Success"}); err != nil {
+			cclog.Errorf("Failed to encode response: %v", err)
+		}
+	} else if delrole != "" {
+		if err := repository.GetUserRepository().RemoveRole(r.Context(), chi.URLParam(r, "id"), delrole); err != nil {
+			handleError(fmt.Errorf("removing role failed: %w", err), http.StatusUnprocessableEntity, rw)
+			return
+		}
+		if err := json.NewEncoder(rw).Encode(DefaultAPIResponse{Message: "Remove Role Success"}); err != nil {
+			cclog.Errorf("Failed to encode response: %v", err)
+		}
+	} else if newproj != "" {
+		if err := repository.GetUserRepository().AddProject(r.Context(), chi.URLParam(r, "id"), newproj); err != nil {
+			handleError(fmt.Errorf("adding project failed: %w", err), http.StatusUnprocessableEntity, rw)
+			return
+		}
+		if err := json.NewEncoder(rw).Encode(DefaultAPIResponse{Message: "Add Project Success"}); err != nil {
+			cclog.Errorf("Failed to encode response: %v", err)
+		}
+	} else if delproj != "" {
+		if err := repository.GetUserRepository().RemoveProject(r.Context(), chi.URLParam(r, "id"), delproj); err != nil {
+			handleError(fmt.Errorf("removing project failed: %w", err), http.StatusUnprocessableEntity, rw)
+			return
+		}
+		if err := json.NewEncoder(rw).Encode(DefaultAPIResponse{Message: "Remove Project Success"}); err != nil {
+			cclog.Errorf("Failed to encode response: %v", err)
+		}
+	} else {
+		handleError(fmt.Errorf("no operation specified: must provide add-role, remove-role, add-project, or remove-project"), http.StatusBadRequest, rw)
 	}
 }
 
@@ -189,17 +177,12 @@ func (api *RestAPI) createUser(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	userProjects := []string{}
-	if project != "" {
-		userProjects = append(userProjects, project)
-	}
-
 	if err := repository.GetUserRepository().AddUser(&schema.User{
 		Username: username,
 		Name:     name,
 		Password: password,
 		Email:    email,
-		Projects: userProjects,
+		Projects: []string{project},
 		Roles:    []string{role},
 	}); err != nil {
 		handleError(fmt.Errorf("adding user failed: %w", err), http.StatusUnprocessableEntity, rw)
