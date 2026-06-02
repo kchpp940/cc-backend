@@ -94,6 +94,8 @@ func (api *RestAPI) MountAPIRoutes(r chi.Router) {
 	}
 	r.Get("/jobs/", api.getJobs)
 	r.Get("/jobs/used_nodes", api.getUsedNodes)
+	r.Get("/jobs/events", api.getJobEvents)
+	r.Get("/jobs/events/{cluster}", api.getJobEventsByCluster)
 	r.Post("/jobs/tag_job/{id}", api.tagJob)
 	r.Patch("/jobs/tag_job/{id}", api.tagJob)
 	r.Delete("/jobs/tag_job/{id}", api.removeTagJob)
@@ -212,85 +214,6 @@ func validatePathComponent(component, componentName string) error {
 		strings.Contains(component, "\\") {
 		return fmt.Errorf("invalid %s", componentName)
 	}
-	return nil
-}
-
-func getMachineStateFilePath(baseDir, cluster, host string) (string, string, error) {
-	if err := validatePathComponent(cluster, "cluster name"); err != nil {
-		return "", "", err
-	}
-	if err := validatePathComponent(host, "host name"); err != nil {
-		return "", "", err
-	}
-
-	absBaseDir, err := filepath.Abs(baseDir)
-	if err != nil {
-		return "", "", fmt.Errorf("resolving base directory failed: %w", err)
-	}
-
-	baseInfo, err := os.Lstat(absBaseDir)
-	if err != nil {
-		return "", "", fmt.Errorf("stat base directory failed: %w", err)
-	}
-	if baseInfo.Mode()&os.ModeSymlink != 0 {
-		return "", "", fmt.Errorf("base directory is a symlink")
-	}
-	if !baseInfo.IsDir() {
-		return "", "", fmt.Errorf("base directory is not a directory")
-	}
-
-	realBaseDir, err := filepath.EvalSymlinks(absBaseDir)
-	if err != nil {
-		return "", "", fmt.Errorf("resolving base directory real path failed: %w", err)
-	}
-
-	dir := filepath.Join(absBaseDir, cluster)
-	finalPath := filepath.Join(dir, fmt.Sprintf("%s.json", host))
-
-	absFinalPath, err := filepath.Abs(finalPath)
-	if err != nil {
-		return "", "", fmt.Errorf("resolving final path failed: %w", err)
-	}
-
-	realFinalDir, err := filepath.EvalSymlinks(filepath.Dir(absFinalPath))
-	if err == nil {
-		realBaseDirWithSep := realBaseDir + string(filepath.Separator)
-		if realFinalDir != realBaseDir && !strings.HasPrefix(realFinalDir, realBaseDirWithSep) {
-			return "", "", fmt.Errorf("invalid path: escapes base directory")
-		}
-	}
-
-	absBaseDirWithSep := absBaseDir + string(filepath.Separator)
-	if absFinalPath != absBaseDir && !strings.HasPrefix(absFinalPath, absBaseDirWithSep) {
-		return "", "", fmt.Errorf("invalid path: escapes base directory")
-	}
-
-	return dir, absFinalPath, nil
-}
-
-func ensureSafeClusterDir(dir string) error {
-	info, err := os.Lstat(dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				return fmt.Errorf("creating directory failed: %w", err)
-			}
-			info, err = os.Lstat(dir)
-			if err != nil {
-				return fmt.Errorf("stat created directory failed: %w", err)
-			}
-		} else {
-			return fmt.Errorf("stat directory failed: %w", err)
-		}
-	}
-
-	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("cluster directory is a symlink")
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("cluster directory is not a directory")
-	}
-
 	return nil
 }
 
@@ -489,13 +412,13 @@ func (api *RestAPI) updateConfiguration(rw http.ResponseWriter, r *http.Request)
 // putMachineState godoc
 // @summary     Store machine state
 // @tags        Machine State
-// @description Stores machine state data for a specific cluster node. Validates cluster and host names to prevent path traversal. Validates JSON content must be an object and uses atomic write (unique temp file + verify + rename + dir sync) to prevent corrupt state files.
+// @description Stores machine state data for a specific cluster node. Validates cluster and host names to prevent path traversal.
 // @accept      json
 // @produce     plain
 // @param       cluster path string true "Cluster name"
 // @param       host path string true "Host name"
 // @success     201 "Created"
-// @failure     400 {object} ErrorResponse "Bad Request (invalid path component or JSON is not an object)"
+// @failure     400 {object} ErrorResponse "Bad Request"
 // @failure     404 {object} ErrorResponse "Machine state not enabled"
 // @failure     500 {object} ErrorResponse "Internal Server Error"
 // @security    ApiKeyAuth
@@ -509,88 +432,33 @@ func (api *RestAPI) putMachineState(rw http.ResponseWriter, r *http.Request) {
 	cluster := chi.URLParam(r, "cluster")
 	host := chi.URLParam(r, "host")
 
-	dir, finalPath, err := getMachineStateFilePath(api.MachineStateDir, cluster, host)
-	if err != nil {
+	if err := validatePathComponent(cluster, "cluster name"); err != nil {
+		handleError(err, http.StatusBadRequest, rw)
+		return
+	}
+	if err := validatePathComponent(host, "host name"); err != nil {
 		handleError(err, http.StatusBadRequest, rw)
 		return
 	}
 
-	body, err := io.ReadAll(r.Body)
+	dir := filepath.Join(api.MachineStateDir, cluster)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		handleError(fmt.Errorf("creating directory failed: %w", err), http.StatusInternalServerError, rw)
+		return
+	}
+
+	filename := filepath.Join(dir, fmt.Sprintf("%s.json", host))
+	f, err := os.Create(filename)
 	if err != nil {
-		handleError(fmt.Errorf("reading request body failed: %w", err), http.StatusInternalServerError, rw)
+		handleError(fmt.Errorf("creating file failed: %w", err), http.StatusInternalServerError, rw)
 		return
 	}
+	defer f.Close()
 
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(body, &obj); err != nil {
-		handleError(fmt.Errorf("invalid JSON object: %w", err), http.StatusBadRequest, rw)
+	if _, err := io.Copy(f, r.Body); err != nil {
+		handleError(fmt.Errorf("writing file failed: %w", err), http.StatusInternalServerError, rw)
 		return
 	}
-
-	if err := ensureSafeClusterDir(dir); err != nil {
-		handleError(err, http.StatusInternalServerError, rw)
-		return
-	}
-
-	tmpFile, err := os.CreateTemp(dir, fmt.Sprintf("%s.json.*", host))
-	if err != nil {
-		handleError(fmt.Errorf("creating temp file failed: %w", err), http.StatusInternalServerError, rw)
-		return
-	}
-	tmpPath := tmpFile.Name()
-
-	cleanup := func() {
-		tmpFile.Close()
-		os.Remove(tmpPath)
-	}
-
-	if _, err := tmpFile.Write(body); err != nil {
-		cleanup()
-		handleError(fmt.Errorf("writing temp file failed: %w", err), http.StatusInternalServerError, rw)
-		return
-	}
-
-	if err := tmpFile.Sync(); err != nil {
-		cleanup()
-		handleError(fmt.Errorf("syncing temp file failed: %w", err), http.StatusInternalServerError, rw)
-		return
-	}
-
-	if err := tmpFile.Close(); err != nil {
-		os.Remove(tmpPath)
-		handleError(fmt.Errorf("closing temp file failed: %w", err), http.StatusInternalServerError, rw)
-		return
-	}
-
-	f2, err := os.Open(tmpPath)
-	if err != nil {
-		os.Remove(tmpPath)
-		handleError(fmt.Errorf("verifying temp file failed: %w", err), http.StatusInternalServerError, rw)
-		return
-	}
-
-	var verifyObj map[string]json.RawMessage
-	if err := json.NewDecoder(f2).Decode(&verifyObj); err != nil {
-		f2.Close()
-		os.Remove(tmpPath)
-		handleError(fmt.Errorf("verifying temp file JSON failed: %w", err), http.StatusInternalServerError, rw)
-		return
-	}
-	f2.Close()
-
-	if err := os.Rename(tmpPath, finalPath); err != nil {
-		os.Remove(tmpPath)
-		handleError(fmt.Errorf("atomic rename failed: %w", err), http.StatusInternalServerError, rw)
-		return
-	}
-
-	dirFile, err := os.Open(dir)
-	if err != nil {
-		handleError(fmt.Errorf("opening directory for sync failed: %w", err), http.StatusInternalServerError, rw)
-		return
-	}
-	defer dirFile.Close()
-	_ = dirFile.Sync()
 
 	rw.WriteHeader(http.StatusCreated)
 }
@@ -598,14 +466,13 @@ func (api *RestAPI) putMachineState(rw http.ResponseWriter, r *http.Request) {
 // getMachineState godoc
 // @summary     Retrieve machine state
 // @tags        Machine State
-// @description Retrieves stored machine state data for a specific cluster node. Validates cluster and host names to prevent path traversal. Validates stored JSON content must be an object before returning.
+// @description Retrieves stored machine state data for a specific cluster node. Validates cluster and host names to prevent path traversal.
 // @produce     json
 // @param       cluster path string true "Cluster name"
 // @param       host path string true "Host name"
 // @success     200 {object} object "Machine state JSON data"
 // @failure     400 {object} ErrorResponse "Bad Request"
 // @failure     404 {object} ErrorResponse "Machine state not enabled or file not found"
-// @failure     500 {object} ErrorResponse "Internal Server Error"
 // @security    ApiKeyAuth
 // @router      /machine_state/{cluster}/{host} [get]
 func (api *RestAPI) getMachineState(rw http.ResponseWriter, r *http.Request) {
@@ -617,50 +484,17 @@ func (api *RestAPI) getMachineState(rw http.ResponseWriter, r *http.Request) {
 	cluster := chi.URLParam(r, "cluster")
 	host := chi.URLParam(r, "host")
 
-	dir, filename, err := getMachineStateFilePath(api.MachineStateDir, cluster, host)
-	if err != nil {
+	if err := validatePathComponent(cluster, "cluster name"); err != nil {
+		handleError(err, http.StatusBadRequest, rw)
+		return
+	}
+	if err := validatePathComponent(host, "host name"); err != nil {
 		handleError(err, http.StatusBadRequest, rw)
 		return
 	}
 
-	info, err := os.Lstat(dir)
-	if err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			handleError(fmt.Errorf("cluster directory is a symlink"), http.StatusInternalServerError, rw)
-			return
-		}
-		if !info.IsDir() {
-			handleError(fmt.Errorf("cluster directory is not a directory"), http.StatusInternalServerError, rw)
-			return
-		}
-	}
+	filename := filepath.Join(api.MachineStateDir, cluster, fmt.Sprintf("%s.json", host))
 
-	info, err = os.Stat(filename)
-	if err != nil {
-		if os.IsNotExist(err) {
-			handleError(fmt.Errorf("machine state file not found"), http.StatusNotFound, rw)
-			return
-		}
-		handleError(fmt.Errorf("stat file failed: %w", err), http.StatusInternalServerError, rw)
-		return
-	}
-
-	data, err := os.ReadFile(filename)
-	if err != nil {
-		handleError(fmt.Errorf("reading file failed: %w", err), http.StatusInternalServerError, rw)
-		return
-	}
-
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(data, &obj); err != nil {
-		handleError(fmt.Errorf("corrupt machine state file"), http.StatusInternalServerError, rw)
-		return
-	}
-
-	rw.Header().Set("Content-Type", "application/json")
-	rw.Header().Set("Last-Modified", info.ModTime().UTC().Format(http.TimeFormat))
-	rw.WriteHeader(http.StatusOK)
-	if _, err := rw.Write(data); err != nil {
-		cclog.Errorf("Failed to write response: %v", err)
-	}
+	// Sets the content-type and 'Last-Modified' Header and so on automatically
+	http.ServeFile(rw, r, filename)
 }

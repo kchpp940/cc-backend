@@ -6,8 +6,8 @@
 package api
 
 import (
-	"database/sql"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"strings"
 	"sync"
@@ -249,38 +249,28 @@ func (api *NatsAPI) handleStartJob(payload string) {
 		return
 	}
 
-	var unlockOnce sync.Once
-	api.RepositoryMutex.Lock()
-	defer unlockOnce.Do(api.RepositoryMutex.Unlock)
-
-	jobs, err := api.JobRepository.FindAll(&req.JobID, &req.Cluster, nil)
-	if err != nil && err != sql.ErrNoRows {
-		cclog.Errorf("NATS start job: checking for duplicate failed: %v", err)
-		return
-	}
-	if err == nil {
-		for _, job := range jobs {
-			if (req.StartTime - job.StartTime) < secondsPerDay {
-				cclog.Errorf("NATS start job: job with jobId %d, cluster %s already exists (dbid: %d)",
-					req.JobID, req.Cluster, job.ID)
-				return
-			}
-		}
-	}
-
 	// When tags are present, insert directly into the job table so that the
 	// returned ID can be used with AddTagOrCreate (which queries the job table).
-	var id int64
-	if len(req.Tags) > 0 {
-		id, err = api.JobRepository.StartDirect(&req)
-	} else {
-		id, err = api.JobRepository.Start(&req)
-	}
+	useDirect := len(req.Tags) > 0
+
+	result, err := api.JobRepository.StartJobWithEvent(
+		&req,
+		useDirect,
+		repository.EventTypeNATSStart,
+		repository.SourceNATS,
+		map[string]interface{}{"user": req.User, "numNodes": req.NumNodes},
+		"Job started via NATS",
+	)
 	if err != nil {
-		cclog.Errorf("NATS start job: insert into database failed: %v", err)
+		if strings.Contains(err.Error(), "already exists") {
+			cclog.Errorf("NATS start job: %v", err)
+		} else {
+			cclog.Errorf("NATS start job: insert into database failed: %v", err)
+		}
 		return
 	}
-	unlockOnce.Do(api.RepositoryMutex.Unlock)
+
+	id := result.NewID
 
 	for _, tag := range req.Tags {
 		if _, err := api.JobRepository.AddTagOrCreate(nil, id, tag.Type, tag.Name, tag.Scope); err != nil {
@@ -350,26 +340,29 @@ func (api *NatsAPI) handleStopJob(payload string) {
 
 	job.Duration = int32(req.StopTime - job.StartTime)
 	job.State = req.State
-	api.JobRepository.Mutex.Lock()
-	defer api.JobRepository.Mutex.Unlock()
 
-	// If the job is still in job_cache, transfer it to the job table first
-	if isCached {
-		newID, err := api.JobRepository.TransferCachedJobToMain(*job.ID)
-		if err != nil {
-			cclog.Errorf("NATS job stop: jobId %d (id %d) on %s: transferring cached job failed: %v",
-				job.JobID, *job.ID, job.Cluster, err)
-			return
-		}
-		cclog.Infof("NATS: transferred cached job to main table: old id %d -> new id %d (jobId=%d)", *job.ID, newID, job.JobID)
-		job.ID = &newID
-	}
-
-	if err := api.JobRepository.Stop(*job.ID, job.Duration, job.State, job.MonitoringStatus); err != nil {
+	result, err := api.JobRepository.StopJobWithEvent(
+		*job.ID,
+		isCached,
+		job.Duration,
+		job.State,
+		job.MonitoringStatus,
+		repository.EventTypeNATSStop,
+		repository.SourceNATS,
+		map[string]interface{}{"stopTime": req.StopTime, "duration": job.Duration},
+		fmt.Sprintf("Job stopped via NATS with state: %s", job.State),
+	)
+	if err != nil {
 		cclog.Errorf("NATS job stop: jobId %d (id %d) on %s: marking job as '%s' failed: %v",
 			job.JobID, *job.ID, job.Cluster, job.State, err)
 		return
 	}
+
+	job.ID = &result.NewID
+	job.JobID = result.JobID
+	job.Cluster = result.Cluster
+	job.StartTime = result.StartTime
+	job.User = result.User
 
 	cclog.Infof("NATS: archiving job (dbid: %d): cluster=%s, jobId=%d, user=%s, startTime=%d, duration=%d, state=%s",
 		*job.ID, job.Cluster, job.JobID, job.User, job.StartTime, job.Duration, job.State)

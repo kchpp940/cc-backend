@@ -899,14 +899,52 @@ func (r *JobRepository) UpdateMonitoringStatus(job int64, monitoringStatus int32
 	r.cache.Del(fmt.Sprintf("metadata:%d", job))
 	r.cache.Del(fmt.Sprintf("energyFootprint:%d", job))
 
+	r.Mutex.Lock()
+	defer r.Mutex.Unlock()
+
+	tx, err := r.DB.Beginx()
+	if err != nil {
+		return fmt.Errorf("UpdateMonitoringStatus: begin transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	var jobMeta schema.Job
+	jobMeta.ID = &job
+	var oldMonitoringStatus int32
+	err = sq.Select("job_id", "cluster", "start_time", "monitoring_status").From("job").
+		Where("job.id = ?", job).
+		RunWith(tx).QueryRow().
+		Scan(&jobMeta.JobID, &jobMeta.Cluster, &jobMeta.StartTime, &oldMonitoringStatus)
+	if err != nil {
+		cclog.Warnf("Error fetching old monitoring status for job %d: %v", job, err)
+	}
+
 	stmt := sq.Update("job").
 		Set("monitoring_status", monitoringStatus).
 		Where("job.id = ?", job)
 
-	if _, err = stmt.RunWith(r.stmtCache).Exec(); err != nil {
+	if _, err = stmt.RunWith(tx).Exec(); err != nil {
 		cclog.Errorf("Error while updating monitoring status for job %d: %v", job, err)
 		return fmt.Errorf("failed to update monitoring status for job %d: %w", job, err)
 	}
+
+	if jobMeta.JobID != 0 && oldMonitoringStatus != monitoringStatus {
+		eventRepo := GetJobEventRepository()
+		oldMS := oldMonitoringStatus
+		newMS := monitoringStatus
+		err = eventRepo.RecordEventWithTx(tx, &jobMeta, EventTypeMonitoringChange, SourceRepository,
+			nil, nil, &oldMS, &newMS,
+			nil,
+			fmt.Sprintf("Monitoring status changed: %d -> %d", oldMonitoringStatus, monitoringStatus))
+		if err != nil {
+			return fmt.Errorf("UpdateMonitoringStatus: record event: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("UpdateMonitoringStatus: commit transaction: %w", err)
+	}
+
 	return nil
 }
 
