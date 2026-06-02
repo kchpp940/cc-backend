@@ -7,12 +7,14 @@ package api
 
 import (
 	"bufio"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ClusterCockpit/cc-backend/internal/archiver"
@@ -730,29 +732,42 @@ func (api *RestAPI) startJob(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// aquire lock to avoid race condition between API calls
+	var unlockOnce sync.Once
+	api.RepositoryMutex.Lock()
+	defer unlockOnce.Do(api.RepositoryMutex.Unlock)
+
+	// Check if combination of (job_id, cluster_id, start_time) already exists:
+	jobs, err := api.JobRepository.FindAll(&req.JobID, &req.Cluster, nil)
+	if err != nil && err != sql.ErrNoRows {
+		handleError(fmt.Errorf("checking for duplicate failed: %w", err), http.StatusInternalServerError, rw)
+		return
+	}
+	if err == nil {
+		for _, job := range jobs {
+			// Check if jobs are within the same day (prevent duplicates)
+			if (req.StartTime - job.StartTime) < secondsPerDay {
+				handleError(fmt.Errorf("a job with that jobId, cluster and startTime already exists: dbid: %d, jobid: %d", *job.ID, job.JobID), http.StatusUnprocessableEntity, rw)
+				return
+			}
+		}
+	}
+
 	// When tags are present, insert directly into the job table so that the
 	// returned ID can be used with AddTagOrCreate (which queries the job table).
 	// Jobs without tags use the cache path as before.
-	useDirect := len(req.Tags) > 0
-
-	result, err := api.JobRepository.StartJobWithEvent(
-		&req,
-		useDirect,
-		repository.EventTypeRESTStart,
-		repository.SourceRESTAPI,
-		map[string]interface{}{"user": req.User, "numNodes": req.NumNodes},
-		"Job started via REST API",
-	)
+	var id int64
+	if len(req.Tags) > 0 {
+		id, err = api.JobRepository.StartDirect(&req)
+	} else {
+		id, err = api.JobRepository.Start(&req)
+	}
 	if err != nil {
-		if strings.Contains(err.Error(), "already exists") {
-			handleError(err, http.StatusUnprocessableEntity, rw)
-		} else {
-			handleError(fmt.Errorf("insert into database failed: %w", err), http.StatusInternalServerError, rw)
-		}
+		handleError(fmt.Errorf("insert into database failed: %w", err), http.StatusInternalServerError, rw)
 		return
 	}
-
-	id := result.NewID
+	// unlock here, adding Tags can be async
+	unlockOnce.Do(api.RepositoryMutex.Unlock)
 
 	for _, tag := range req.Tags {
 		if _, err := api.JobRepository.AddTagOrCreate(repository.GetUserFromContext(r.Context()), id, tag.Type, tag.Name, tag.Scope); err != nil {
@@ -997,28 +1012,25 @@ func (api *RestAPI) checkAndHandleStopJob(rw http.ResponseWriter, job *schema.Jo
 	// Mark job as stopped in the database (update state and duration)
 	job.Duration = int32(req.StopTime - job.StartTime)
 	job.State = req.State
+	api.JobRepository.Mutex.Lock()
+	defer api.JobRepository.Mutex.Unlock()
 
-	result, err := api.JobRepository.StopJobWithEvent(
-		*job.ID,
-		isCached,
-		job.Duration,
-		job.State,
-		job.MonitoringStatus,
-		repository.EventTypeRESTStop,
-		repository.SourceRESTAPI,
-		map[string]interface{}{"stopTime": req.StopTime, "duration": job.Duration},
-		fmt.Sprintf("Job stopped via REST API with state: %s", job.State),
-	)
-	if err != nil {
+	// If the job is still in job_cache, transfer it to the job table first
+	// so that job.ID always points to the job table for downstream code
+	if isCached {
+		newID, err := api.JobRepository.TransferCachedJobToMain(*job.ID)
+		if err != nil {
+			handleError(fmt.Errorf("jobId %d (id %d) on %s : transferring cached job failed: %w", job.JobID, *job.ID, job.Cluster, err), http.StatusInternalServerError, rw)
+			return
+		}
+		cclog.Infof("transferred cached job to main table: old id %d -> new id %d (jobId=%d)", *job.ID, newID, job.JobID)
+		job.ID = &newID
+	}
+
+	if err := api.JobRepository.Stop(*job.ID, job.Duration, job.State, job.MonitoringStatus); err != nil {
 		handleError(fmt.Errorf("jobId %d (id %d) on %s : marking job as '%s' (duration: %d) in DB failed: %w", job.JobID, *job.ID, job.Cluster, job.State, job.Duration, err), http.StatusInternalServerError, rw)
 		return
 	}
-
-	job.ID = &result.NewID
-	job.JobID = result.JobID
-	job.Cluster = result.Cluster
-	job.StartTime = result.StartTime
-	job.User = result.User
 
 	cclog.Infof("archiving job... (dbid: %d): cluster=%s, jobId=%d, user=%s, startTime=%d, duration=%d, state=%s", *job.ID, job.Cluster, job.JobID, job.User, job.StartTime, job.Duration, job.State)
 
@@ -1088,136 +1100,8 @@ func (api *RestAPI) getJobMetrics(rw http.ResponseWriter, r *http.Request) {
 }
 
 // GetUsedNodesAPIResponse model
-type GetJobEventsAPIResponse struct {
-	Events []*repository.JobEvent `json:"events"` // Array of job lifecycle events
-	Items  int                    `json:"items"`  // Number of events returned
-}
-
 type GetUsedNodesAPIResponse struct {
 	UsedNodes map[string][]string `json:"usedNodes"` // Map of cluster names to lists of used node hostnames
-}
-
-// getJobEvents godoc
-// @summary     Get job lifecycle event timeline
-// @tags Job query
-// @description Get the complete lifecycle event timeline for a specific job, identified by jobId, cluster, and startTime.
-// @description Returns all events from job creation, through state changes, to archiving success or failure.
-// @produce     json
-// @param       jobId          query    int               true  "Cluster Job ID"
-// @param       cluster        query    string            true  "Cluster name"
-// @param       startTime      query    int               true  "Start time of the job as unix epoch timestamp"
-// @success     200            {object} api.GetJobEventsAPIResponse  "Job event timeline"
-// @failure     400            {object} api.ErrorResponse            "Bad Request"
-// @failure     401            {object} api.ErrorResponse            "Unauthorized"
-// @failure     403            {object} api.ErrorResponse            "Forbidden"
-// @failure     500            {object} api.ErrorResponse            "Internal Server Error"
-// @security    ApiKeyAuth
-// @router      /api/jobs/events [get]
-func (api *RestAPI) getJobEvents(rw http.ResponseWriter, r *http.Request) {
-	jobIDStr := r.URL.Query().Get("jobId")
-	cluster := r.URL.Query().Get("cluster")
-	startTimeStr := r.URL.Query().Get("startTime")
-
-	if jobIDStr == "" || cluster == "" || startTimeStr == "" {
-		handleError(fmt.Errorf("missing required query parameters: jobId, cluster, startTime"),
-			http.StatusBadRequest, rw)
-		return
-	}
-
-	jobID, err := strconv.ParseInt(jobIDStr, 10, 64)
-	if err != nil {
-		handleError(fmt.Errorf("invalid jobId: %w", err), http.StatusBadRequest, rw)
-		return
-	}
-
-	startTime, err := strconv.ParseInt(startTimeStr, 10, 64)
-	if err != nil {
-		handleError(fmt.Errorf("invalid startTime: %w", err), http.StatusBadRequest, rw)
-		return
-	}
-
-	eventRepo := repository.GetJobEventRepository()
-	events, err := eventRepo.GetEventsByJob(r.Context(), jobID, cluster, startTime)
-	if err != nil {
-		handleError(fmt.Errorf("failed to get job events: %w", err), http.StatusInternalServerError, rw)
-		return
-	}
-
-	cclog.Debugf("/api/jobs/events: %d events returned for job %d on %s", len(events), jobID, cluster)
-	rw.Header().Add("Content-Type", "application/json")
-	bw := bufio.NewWriter(rw)
-	defer bw.Flush()
-
-	payload := GetJobEventsAPIResponse{
-		Events: events,
-		Items:  len(events),
-	}
-
-	if err := json.NewEncoder(bw).Encode(payload); err != nil {
-		handleError(err, http.StatusInternalServerError, rw)
-		return
-	}
-}
-
-// getJobEventsByCluster godoc
-// @summary     Get job lifecycle events for a cluster
-// @tags Job query
-// @description Get job lifecycle events for all jobs in a specific cluster within a time range.
-// @produce     json
-// @param       cluster        path     string            true  "Cluster name"
-// @param       fromTime       query    int               false "Start of time range as unix epoch timestamp (default: 0 = no limit)"
-// @param       toTime         query    int               false "End of time range as unix epoch timestamp (default: 0 = no limit)"
-// @param       limit          query    int               false "Maximum number of events to return (default: 100)"
-// @success     200            {object} api.GetJobEventsAPIResponse  "Job events for cluster"
-// @failure     400            {object} api.ErrorResponse            "Bad Request"
-// @failure     401            {object} api.ErrorResponse            "Unauthorized"
-// @failure     403            {object} api.ErrorResponse            "Forbidden"
-// @failure     500            {object} api.ErrorResponse            "Internal Server Error"
-// @security    ApiKeyAuth
-// @router      /api/jobs/events/{cluster} [get]
-func (api *RestAPI) getJobEventsByCluster(rw http.ResponseWriter, r *http.Request) {
-	cluster := chi.URLParam(r, "cluster")
-	if cluster == "" {
-		handleError(fmt.Errorf("missing required path parameter: cluster"),
-			http.StatusBadRequest, rw)
-		return
-	}
-
-	fromTime := int64(0)
-	toTime := int64(0)
-	limit := 100
-
-	if fromStr := r.URL.Query().Get("fromTime"); fromStr != "" {
-		fromTime, _ = strconv.ParseInt(fromStr, 10, 64)
-	}
-	if toStr := r.URL.Query().Get("toTime"); toStr != "" {
-		toTime, _ = strconv.ParseInt(toStr, 10, 64)
-	}
-	if limitStr := r.URL.Query().Get("limit"); limitStr != "" {
-		limit, _ = strconv.Atoi(limitStr)
-	}
-
-	eventRepo := repository.GetJobEventRepository()
-	events, err := eventRepo.GetEventsByCluster(r.Context(), cluster, fromTime, toTime, limit)
-	if err != nil {
-		handleError(fmt.Errorf("failed to get job events for cluster %s: %w", cluster, err), http.StatusInternalServerError, rw)
-		return
-	}
-
-	cclog.Debugf("/api/jobs/events/%s: %d events returned", cluster, len(events))
-	rw.Header().Add("Content-Type", "application/json")
-	bw := bufio.NewWriter(rw)
-	defer bw.Flush()
-
-	payload := GetJobEventsAPIResponse{
-		Events: events,
-		Items:  len(events),
-	}
-
-	if err := json.NewEncoder(bw).Encode(payload); err != nil {
-		handleError(err, http.StatusInternalServerError, rw)
-		return
-	}
 }
 
 // getUsedNodes godoc

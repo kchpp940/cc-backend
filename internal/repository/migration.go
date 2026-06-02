@@ -21,7 +21,7 @@ import (
 // is added to internal/repository/migrations/sqlite3/.
 //
 // Version history:
-//   - Version 12: Add job_events table for tracking job lifecycle events
+//   - Version 12: Project-scoped API tokens table
 //   - Version 11: Optimize job table indexes (reduce from ~78 to 48, add covering/partial indexes)
 //   - Version 10: Node table
 //

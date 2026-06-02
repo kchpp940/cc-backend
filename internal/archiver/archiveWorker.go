@@ -123,24 +123,10 @@ func archivingWorker() {
 			}
 
 			start := time.Now()
-			eventRepo := repository.GetJobEventRepository()
-
-			var oldMS int32
-			oldMS = job.MonitoringStatus
-			eventRepo.RecordEvent(job, repository.EventTypeArchiveStarted, repository.SourceArchiver,
-				nil, nil, &oldMS, nil,
-				map[string]interface{}{"startTime": start.Unix()},
-				"Archiving started, processing job data")
-
 			// not using meta data, called to load JobMeta into Cache?
 			// will fail if job meta not in repository
 			if _, err := jobRepo.FetchMetadata(job); err != nil {
 				cclog.Errorf("archiving job (dbid: %d) failed at check metadata step: %s", *job.ID, err.Error())
-				newMS := schema.MonitoringStatusArchivingFailed
-				eventRepo.RecordEvent(job, repository.EventTypeArchiveFailed, repository.SourceArchiver,
-					nil, nil, &oldMS, &newMS,
-					map[string]interface{}{"error": err.Error(), "step": "check_metadata"},
-					fmt.Sprintf("Archiving failed: %v", err))
 				jobRepo.UpdateMonitoringStatus(*job.ID, schema.MonitoringStatusArchivingFailed)
 				archivePending.Done()
 				continue
@@ -151,11 +137,6 @@ func archivingWorker() {
 			jobMeta, err := ArchiveJob(job, shutdownCtx)
 			if err != nil {
 				cclog.Errorf("archiving job (dbid: %d) failed at archiving job step: %s", *job.ID, err.Error())
-				newMS := schema.MonitoringStatusArchivingFailed
-				eventRepo.RecordEvent(job, repository.EventTypeArchiveFailed, repository.SourceArchiver,
-					nil, nil, &oldMS, &newMS,
-					map[string]interface{}{"error": err.Error(), "step": "archive_job"},
-					fmt.Sprintf("Archiving failed: %v", err))
 				jobRepo.UpdateMonitoringStatus(*job.ID, schema.MonitoringStatusArchivingFailed)
 				archivePending.Done()
 				continue
@@ -165,21 +146,11 @@ func archivingWorker() {
 
 			if stmt, err = jobRepo.UpdateFootprint(stmt, jobMeta); err != nil {
 				cclog.Errorf("archiving job (dbid: %d) failed at update Footprint step: %s", *job.ID, err.Error())
-				newMS := schema.MonitoringStatusArchivingFailed
-				eventRepo.RecordEvent(job, repository.EventTypeArchiveFailed, repository.SourceArchiver,
-					nil, nil, &oldMS, &newMS,
-					map[string]interface{}{"error": err.Error(), "step": "update_footprint"},
-					fmt.Sprintf("Archiving failed: %v", err))
 				archivePending.Done()
 				continue
 			}
 			if stmt, err = jobRepo.UpdateEnergy(stmt, jobMeta); err != nil {
 				cclog.Errorf("archiving job (dbid: %d) failed at update Energy step: %s", *job.ID, err.Error())
-				newMS := schema.MonitoringStatusArchivingFailed
-				eventRepo.RecordEvent(job, repository.EventTypeArchiveFailed, repository.SourceArchiver,
-					nil, nil, &oldMS, &newMS,
-					map[string]interface{}{"error": err.Error(), "step": "update_energy"},
-					fmt.Sprintf("Archiving failed: %v", err))
 				archivePending.Done()
 				continue
 			}
@@ -187,21 +158,9 @@ func archivingWorker() {
 			stmt = jobRepo.MarkArchived(stmt, schema.MonitoringStatusArchivingSuccessful)
 			if err := jobRepo.Execute(stmt); err != nil {
 				cclog.Errorf("archiving job (dbid: %d) failed at db execute: %s", *job.ID, err.Error())
-				newMS := schema.MonitoringStatusArchivingFailed
-				eventRepo.RecordEvent(job, repository.EventTypeArchiveFailed, repository.SourceArchiver,
-					nil, nil, &oldMS, &newMS,
-					map[string]interface{}{"error": err.Error(), "step": "db_execute"},
-					fmt.Sprintf("Archiving failed: %v", err))
 				archivePending.Done()
 				continue
 			}
-
-			newMS := schema.MonitoringStatusArchivingSuccessful
-			eventRepo.RecordEvent(job, repository.EventTypeArchiveSucceeded, repository.SourceArchiver,
-				nil, nil, &oldMS, &newMS,
-				map[string]interface{}{"durationMs": time.Since(start).Milliseconds()},
-				"Archiving completed successfully")
-
 			cclog.Debugf("archiving job %d took %s", job.JobID, time.Since(start))
 			cclog.Infof("archiving job (dbid: %d) successful", *job.ID)
 
@@ -229,11 +188,6 @@ func TriggerArchiving(job *schema.Job) {
 	if archiveChannel == nil {
 		cclog.Fatal("Cannot archive without archiving channel. Did you Start the archiver?")
 	}
-
-	eventRepo := repository.GetJobEventRepository()
-	eventRepo.RecordEvent(job, repository.EventTypeArchiveTriggered, repository.SourceArchiver,
-		nil, nil, nil, nil,
-		nil, "Archiving triggered, job queued for processing")
 
 	archivePending.Add(1)
 	archiveChannel <- job

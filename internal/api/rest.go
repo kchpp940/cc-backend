@@ -94,8 +94,6 @@ func (api *RestAPI) MountAPIRoutes(r chi.Router) {
 	}
 	r.Get("/jobs/", api.getJobs)
 	r.Get("/jobs/used_nodes", api.getUsedNodes)
-	r.Get("/jobs/events", api.getJobEvents)
-	r.Get("/jobs/events/{cluster}", api.getJobEventsByCluster)
 	r.Post("/jobs/tag_job/{id}", api.tagJob)
 	r.Patch("/jobs/tag_job/{id}", api.tagJob)
 	r.Delete("/jobs/tag_job/{id}", api.removeTagJob)
@@ -159,6 +157,44 @@ func (api *RestAPI) MountConfigAPIRoutes(r chi.Router) {
 		r.Get("/config/taggers/", api.getTaggers)
 		r.Post("/config/taggers/run/", api.runTagger)
 	}
+}
+
+// MountProjectTokenManagementRoutes registers project-scoped API token management endpoints.
+// These routes are mounted under /projectapi/tokens and use session/JWT auth only
+// (no project token fallback) to prevent token chaining attacks.
+func (api *RestAPI) MountProjectTokenManagementRoutes(r chi.Router) {
+	r.Post("/", api.createProjectToken)
+	r.Delete("/{id}", api.revokeProjectToken)
+	r.Get("/", api.listProjectTokens)
+}
+
+// MountProjectScopeAPIRoutes registers business API endpoints that support
+// project-scoped API tokens for authentication. Handlers use
+// repository.CheckProjectScope() for fine-grained project and scope permission checks.
+// These routes are mounted under /projectapi.
+// Read operations (GET) allow ro/rw scope; write operations (POST/PUT/PATCH/DELETE) require rw scope.
+func (api *RestAPI) MountProjectScopeAPIRoutes(r chi.Router) {
+	// Job query routes (read: ro or rw)
+	r.Get("/jobs/", api.getJobsScoped)
+	r.Get("/jobs/{id}", api.getCompleteJobByIDScoped)
+	r.Post("/jobs/{id}", api.getJobByIDScoped)
+	r.Get("/jobs/metrics/{id}", api.getJobMetricsScoped)
+
+	// Job mutation routes (write: rw only)
+	if config.Keys.APISubjects == nil {
+		r.Post("/jobs/start_job/", api.startJobScoped)
+		r.Put("/jobs/start_job/", api.startJobScoped)
+		r.Post("/jobs/stop_job/", api.stopJobScoped)
+		r.Put("/jobs/stop_job/", api.stopJobScoped)
+	}
+	r.Post("/jobs/tag_job/{id}", api.tagJobScoped)
+	r.Patch("/jobs/tag_job/{id}", api.tagJobScoped)
+	r.Delete("/jobs/tag_job/{id}", api.removeTagJobScoped)
+	r.Patch("/jobs/edit_meta/{id}", api.editMetaScoped)
+	r.Patch("/jobs/edit_meta/", api.editMetaByRequestScoped)
+	r.Delete("/jobs/delete_job/", api.deleteJobByRequestScoped)
+	r.Delete("/jobs/delete_job/{id}", api.deleteJobByIDScoped)
+	r.Delete("/jobs/delete_job_before/{ts}", api.deleteJobBeforeScoped)
 }
 
 // MountFrontendAPIRoutes registers frontend-specific API endpoints.
