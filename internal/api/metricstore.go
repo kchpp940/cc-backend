@@ -13,9 +13,12 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/ClusterCockpit/cc-backend/internal/metricdispatch"
 	"github.com/ClusterCockpit/cc-backend/pkg/metricstore"
 	cclog "github.com/ClusterCockpit/cc-lib/v2/ccLogger"
+	"github.com/ClusterCockpit/cc-lib/v2/schema"
 
 	"github.com/ClusterCockpit/cc-line-protocol/v2/lineprotocol"
 )
@@ -147,5 +150,167 @@ func debugMetrics(rw http.ResponseWriter, r *http.Request) {
 	if err := ms.DebugDump(bufio.NewWriter(rw), selector); err != nil {
 		handleError(err, http.StatusBadRequest, rw)
 		return
+	}
+}
+
+type AggregatedNodeQueryRequest struct {
+	Cluster    string   `json:"cluster"`
+	Nodes      []string `json:"nodes"`
+	Metrics    []string `json:"metrics"`
+	Scopes     []string `json:"scopes,omitempty"`
+	From       int64    `json:"from"`
+	To         int64    `json:"to"`
+	Resolution int      `json:"resolution,omitempty"`
+}
+
+type AggregatedNodeQueryResponse struct {
+	Nodes          []string                                 `json:"nodes"`
+	Data           map[string]schema.JobData                `json:"data"`
+	Backends       []metricdispatch.SubClusterSuccessDetail `json:"backends,omitempty"`
+	MissingNodes   []string                                 `json:"missingNodes,omitempty"`
+	MissingMetrics []metricdispatch.MissingMetricDetail     `json:"missingMetrics,omitempty"`
+	Errors         []metricdispatch.SubClusterErrorDetail   `json:"errors,omitempty"`
+}
+
+func aggregatedNodeQuery(rw http.ResponseWriter, r *http.Request) {
+	rw.Header().Add("Content-Type", "application/json")
+
+	var req AggregatedNodeQueryRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		handleError(fmt.Errorf("invalid request body: %w", err), http.StatusBadRequest, rw)
+		return
+	}
+
+	if req.Cluster == "" {
+		handleError(errors.New("'cluster' is required"), http.StatusBadRequest, rw)
+		return
+	}
+	if len(req.Nodes) == 0 {
+		handleError(errors.New("'nodes' is required and must not be empty"), http.StatusBadRequest, rw)
+		return
+	}
+	if len(req.Metrics) == 0 {
+		handleError(errors.New("'metrics' is required and must not be empty"), http.StatusBadRequest, rw)
+		return
+	}
+	if req.From == 0 || req.To == 0 {
+		handleError(errors.New("'from' and 'to' are required"), http.StatusBadRequest, rw)
+		return
+	}
+
+	scopes := make([]schema.MetricScope, 0, len(req.Scopes))
+	for _, s := range req.Scopes {
+		switch schema.MetricScope(s) {
+		case schema.MetricScopeNode, schema.MetricScopeSocket, schema.MetricScopeCore,
+			schema.MetricScopeHWThread, schema.MetricScopeMemoryDomain, schema.MetricScopeAccelerator:
+			scopes = append(scopes, schema.MetricScope(s))
+		default:
+			handleError(fmt.Errorf("invalid scope '%s': must be one of node, socket, core, hwthread, memorydomain, accelerator", s), http.StatusBadRequest, rw)
+			return
+		}
+	}
+	if len(scopes) == 0 {
+		scopes = []schema.MetricScope{schema.MetricScopeNode}
+	}
+
+	data, uniqueNodes, aggErr := metricdispatch.LoadAggregatedNodeData(
+		req.Cluster,
+		req.Nodes,
+		req.Metrics,
+		scopes,
+		req.Resolution,
+		time.Unix(req.From, 0),
+		time.Unix(req.To, 0),
+		r.Context(),
+	)
+
+	resp := AggregatedNodeQueryResponse{
+		Nodes: uniqueNodes,
+		Data:  data,
+	}
+	if data == nil {
+		resp.Data = make(map[string]schema.JobData)
+	}
+
+	if aggErr != nil {
+		resp.Backends = aggErr.Successes
+		resp.Errors = aggErr.Errors
+
+		hasData := make(map[string]bool, len(data))
+		for host := range data {
+			hasData[host] = true
+		}
+
+		missingNodes := make([]string, 0)
+		for _, host := range uniqueNodes {
+			if !hasData[host] {
+				missingNodes = append(missingNodes, host)
+			}
+		}
+		if len(missingNodes) > 0 {
+			resp.MissingNodes = missingNodes
+		}
+
+		hasMissingMetrics := false
+		resp.MissingMetrics = make([]metricdispatch.MissingMetricDetail, 0)
+
+		for _, host := range uniqueNodes {
+			hostData, ok := data[host]
+			if !ok {
+				for _, metric := range req.Metrics {
+					for _, scope := range scopes {
+						resp.MissingMetrics = append(resp.MissingMetrics, metricdispatch.MissingMetricDetail{
+							Node:   host,
+							Metric: metric,
+							Scope:  scope,
+						})
+						hasMissingMetrics = true
+					}
+				}
+				continue
+			}
+
+			for _, metric := range req.Metrics {
+				metricData, ok := hostData[metric]
+				if !ok {
+					for _, scope := range scopes {
+						resp.MissingMetrics = append(resp.MissingMetrics, metricdispatch.MissingMetricDetail{
+							Node:   host,
+							Metric: metric,
+							Scope:  scope,
+						})
+						hasMissingMetrics = true
+					}
+					continue
+				}
+
+				for _, scope := range scopes {
+					if _, ok := metricData[scope]; !ok {
+						resp.MissingMetrics = append(resp.MissingMetrics, metricdispatch.MissingMetricDetail{
+							Node:   host,
+							Metric: metric,
+							Scope:  scope,
+						})
+						hasMissingMetrics = true
+					}
+				}
+			}
+		}
+
+		if !hasMissingMetrics {
+			resp.MissingMetrics = nil
+		}
+
+		if aggErr.HasErrors() || hasMissingMetrics {
+			rw.WriteHeader(http.StatusServiceUnavailable)
+		} else {
+			rw.WriteHeader(http.StatusOK)
+		}
+	} else {
+		rw.WriteHeader(http.StatusOK)
+	}
+
+	if err := json.NewEncoder(rw).Encode(resp); err != nil {
+		cclog.Errorf("aggregatedNodeQuery: failed to encode response: %v", err)
 	}
 }

@@ -270,30 +270,6 @@ func (s *Server) init() error {
 		s.restAPIHandle.MountConfigAPIRoutes(configapi)
 	})
 
-	// Project token management routes (session/JWT auth only, no project token fallback)
-	// Token management endpoints can only be accessed by logged-in managers/admins
-	// to prevent token chaining attacks.
-	s.router.Route("/projectapi/tokens", func(tokenmgr chi.Router) {
-		if !config.Keys.DisableAuthentication {
-			tokenmgr.Use(func(next http.Handler) http.Handler {
-				return authHandle.AuthProjectTokenAPI(next, onFailureResponse)
-			})
-		}
-		s.restAPIHandle.MountProjectTokenManagementRoutes(tokenmgr)
-	})
-
-	// Project-scoped business API routes (supports both session auth and project token auth)
-	// Project tokens can be used here as access credentials for business operations.
-	// Handlers should use repository.CheckProjectScope() for fine-grained permission checks.
-	s.router.Route("/projectapi", func(projectapi chi.Router) {
-		if !config.Keys.DisableAuthentication {
-			projectapi.Use(func(next http.Handler) http.Handler {
-				return authHandle.AuthProjectTokenScope(next, onFailureResponse)
-			})
-		}
-		s.restAPIHandle.MountProjectScopeAPIRoutes(projectapi)
-	})
-
 	// Frontend API routes
 	s.router.Route("/frontend", func(frontendapi chi.Router) {
 		if !config.Keys.DisableAuthentication {
@@ -314,8 +290,7 @@ func (s *Server) init() error {
 	// 404 handler for pages and API routes
 	notFoundHandler := func(rw http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/userapi/") ||
-			strings.HasPrefix(r.URL.Path, "/frontend/") || strings.HasPrefix(r.URL.Path, "/config/") ||
-			strings.HasPrefix(r.URL.Path, "/projectapi/") {
+			strings.HasPrefix(r.URL.Path, "/frontend/") || strings.HasPrefix(r.URL.Path, "/config/") {
 			rw.Header().Set("Content-Type", "application/json")
 			rw.WriteHeader(http.StatusNotFound)
 			json.NewEncoder(rw).Encode(map[string]string{

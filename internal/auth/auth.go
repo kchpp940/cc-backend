@@ -18,7 +18,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"strings"
 	"sync"
 	"time"
 
@@ -565,75 +564,6 @@ func (auth *Authentication) AuthConfigAPI(
 			return
 		}
 		cclog.Info("auth config api -> authentication failed: no auth")
-		onfailure(rw, r, errors.New("unauthorized"))
-	})
-}
-
-// AuthProjectTokenAPI authenticates users for project-scoped token management endpoints.
-// Only allows session/JWT authenticated users with manager role or higher.
-// Project tokens themselves CANNOT be used to manage tokens (prevents token chaining).
-func (auth *Authentication) AuthProjectTokenAPI(
-	onsuccess http.Handler,
-	onfailure func(rw http.ResponseWriter, r *http.Request, authErr error),
-) http.Handler {
-	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		user, err := auth.AuthViaSession(rw, r)
-		if err != nil {
-			cclog.Infof("auth project token api -> session auth failed: %s", err.Error())
-			onfailure(rw, r, err)
-			return
-		}
-		if user != nil && user.HasRole(schema.RoleManager) {
-			ctx := context.WithValue(r.Context(), repository.ContextUserKey, user)
-			onsuccess.ServeHTTP(rw, r.WithContext(ctx))
-			return
-		}
-		cclog.Info("auth project token api -> authentication failed: no auth or insufficient role")
-		onfailure(rw, r, errors.New("unauthorized"))
-	})
-}
-
-// AuthProjectTokenScope authenticates users and project tokens for business API endpoints.
-// Supports both session/JWT auth (for logged-in users) and project token auth (for API access).
-// Actual project and scope permission checks should be done in the handler via
-// repository.CheckProjectScope().
-func (auth *Authentication) AuthProjectTokenScope(
-	onsuccess http.Handler,
-	onfailure func(rw http.ResponseWriter, r *http.Request, authErr error),
-) http.Handler {
-	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		user, err := auth.AuthViaSession(rw, r)
-		if err == nil && user != nil {
-			ctx := context.WithValue(r.Context(), repository.ContextUserKey, user)
-			onsuccess.ServeHTTP(rw, r.WithContext(ctx))
-			return
-		}
-
-		rawToken := r.Header.Get("X-Auth-Token")
-		if rawToken == "" {
-			rawToken = r.Header.Get("Authorization")
-			rawToken = strings.TrimPrefix(rawToken, "Bearer ")
-		}
-		if rawToken == "" {
-			cclog.Info("auth project token scope -> no session or token")
-			onfailure(rw, r, errors.New("unauthorized"))
-			return
-		}
-
-		tokenUser, token, err := repository.GetProjectTokenRepository().AuthViaProjectToken(rawToken)
-		if err != nil {
-			cclog.Infof("auth project token scope -> token auth failed: %s", err.Error())
-			onfailure(rw, r, err)
-			return
-		}
-		if tokenUser != nil && token != nil {
-			ctx := context.WithValue(r.Context(), repository.ContextUserKey, tokenUser)
-			ctx = context.WithValue(ctx, repository.ContextProjectTokenKey, token)
-			onsuccess.ServeHTTP(rw, r.WithContext(ctx))
-			return
-		}
-
-		cclog.Info("auth project token scope -> authentication failed: no auth")
 		onfailure(rw, r, errors.New("unauthorized"))
 	})
 }

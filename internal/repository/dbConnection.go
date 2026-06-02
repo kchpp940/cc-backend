@@ -136,8 +136,6 @@ func ResetConnection() error {
 	userRepoOnce = sync.Once{}
 	userCfgRepoInstance = nil
 	userCfgRepoOnce = sync.Once{}
-	projectTokenRepoInstance = nil
-	projectTokenRepoOnce = sync.Once{}
 
 	return nil
 }

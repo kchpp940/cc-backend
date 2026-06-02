@@ -461,6 +461,173 @@ func LoadNodeListData(
 	return data, nil
 }
 
+// LoadAggregatedNodeData retrieves metric data for a set of nodes that may span
+// multiple subclusters, automatically routing each group to the correct metric backend.
+//
+// Unlike LoadNodeListData which requires the caller to know the subcluster upfront,
+// this function discovers the subcluster for each node, groups nodes accordingly,
+// dispatches requests to the appropriate backends, and merges the results.
+// Partial failures are captured per subcluster in the returned AggregatedQueryError,
+// allowing the caller to still use the successfully retrieved data.
+func LoadAggregatedNodeData(
+	cluster string,
+	nodes []string,
+	metrics []string,
+	scopes []schema.MetricScope,
+	resolution int,
+	from, to time.Time,
+	ctx context.Context,
+) (map[string]schema.JobData, []string, *AggregatedQueryError) {
+	if metrics == nil {
+		for _, m := range archive.GetCluster(cluster).MetricConfig {
+			metrics = append(metrics, m.Name)
+		}
+	}
+
+	if scopes == nil {
+		scopes = []schema.MetricScope{schema.MetricScopeNode}
+	}
+
+	seen := make(map[string]bool, len(nodes))
+	uniqueNodes := make([]string, 0, len(nodes))
+	for _, node := range nodes {
+		if !seen[node] {
+			seen[node] = true
+			uniqueNodes = append(uniqueNodes, node)
+		}
+	}
+
+	subClusterNodes := make(map[string][]string)
+	var aggErr AggregatedQueryError
+
+	for _, node := range uniqueNodes {
+		sc, err := archive.GetSubClusterByNode(cluster, node)
+		if err != nil {
+			aggErr.Errors = append(aggErr.Errors, SubClusterErrorDetail{
+				SubCluster: "unknown",
+				Nodes:      []string{node},
+				Backend:    "none",
+				Error:      fmt.Sprintf("could not resolve subcluster for node: %s", err.Error()),
+			})
+			continue
+		}
+		subClusterNodes[sc] = append(subClusterNodes[sc], node)
+	}
+
+	merged := make(map[string]schema.JobData, len(uniqueNodes))
+
+	for sc, scNodes := range subClusterNodes {
+		repo, err := GetMetricDataRepo(cluster, sc)
+		if err != nil {
+			aggErr.Errors = append(aggErr.Errors, SubClusterErrorDetail{
+				SubCluster: sc,
+				Nodes:      scNodes,
+				Backend:    "none",
+				Error:      err.Error(),
+			})
+			continue
+		}
+
+		backendName := backendNameFor(cluster, sc)
+
+		data, err := repo.LoadNodeListData(cluster, sc, scNodes, metrics, scopes, resolution, from, to, ctx)
+		if err != nil {
+			aggErr.Errors = append(aggErr.Errors, SubClusterErrorDetail{
+				SubCluster: sc,
+				Nodes:      scNodes,
+				Backend:    backendName,
+				Error:      err.Error(),
+			})
+		}
+
+		if data == nil {
+			continue
+		}
+
+		successNodes := make([]string, 0, len(scNodes))
+		successMetrics := make(map[string]bool)
+		successScopes := make(map[schema.MetricScope]bool)
+
+		for hostname, jd := range data {
+			successNodes = append(successNodes, hostname)
+			existing, ok := merged[hostname]
+			if !ok {
+				existing = make(schema.JobData)
+				merged[hostname] = existing
+			}
+			for metricName, scopeMap := range jd {
+				successMetrics[metricName] = true
+				existingScopes, ok := existing[metricName]
+				if !ok {
+					existingScopes = make(map[schema.MetricScope]*schema.JobMetric)
+					existing[metricName] = existingScopes
+				}
+				for scope, jobMetric := range scopeMap {
+					successScopes[scope] = true
+					if _, exists := existingScopes[scope]; !exists {
+						existingScopes[scope] = copyJobMetric(jobMetric)
+					} else {
+						aggErr.Errors = append(aggErr.Errors, SubClusterErrorDetail{
+							SubCluster: sc,
+							Nodes:      []string{hostname},
+							Backend:    backendName,
+							Error:      fmt.Sprintf("conflict: metric %s at scope %s already populated from another backend for node %s", metricName, scope, hostname),
+						})
+					}
+				}
+			}
+		}
+
+		metricList := make([]string, 0, len(successMetrics))
+		for m := range successMetrics {
+			metricList = append(metricList, m)
+		}
+		scopeList := make([]schema.MetricScope, 0, len(successScopes))
+		for s := range successScopes {
+			scopeList = append(scopeList, s)
+		}
+
+		aggErr.Successes = append(aggErr.Successes, SubClusterSuccessDetail{
+			SubCluster: sc,
+			Nodes:      successNodes,
+			Metrics:    metricList,
+			Scopes:     scopeList,
+			Backend:    backendName,
+		})
+	}
+
+	const maxSeriesSize int = 8
+	for _, jd := range merged {
+		for _, scopes := range jd {
+			for _, jm := range scopes {
+				if jm.StatisticsSeries != nil || len(jm.Series) < maxSeriesSize {
+					continue
+				}
+				jm.AddStatisticsSeries()
+			}
+		}
+	}
+
+	if aggErr.HasErrors() {
+		return merged, uniqueNodes, &aggErr
+	}
+	return merged, uniqueNodes, &aggErr
+}
+
+func backendNameFor(cluster, subCluster string) string {
+	key := cluster + "-" + subCluster
+	if _, ok := metricDataRepos[key]; ok {
+		return "external:" + key
+	}
+	if _, ok := metricDataRepos[cluster]; ok {
+		return "external:" + cluster
+	}
+	if _, ok := metricDataRepos["*"]; ok {
+		return "external:wildcard"
+	}
+	return "internal"
+}
+
 // deepCopy creates a deep copy of JobData to prevent cache corruption when modifying
 // archived data (e.g., during resampling). This ensures the cached archive data remains
 // immutable while allowing per-request transformations.

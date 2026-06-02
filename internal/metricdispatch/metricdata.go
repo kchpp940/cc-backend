@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/ClusterCockpit/cc-backend/internal/config"
@@ -63,6 +64,44 @@ type CCMetricStoreConfig struct {
 	Scope string `json:"scope"`
 	URL   string `json:"url"`
 	Token string `json:"token"`
+}
+
+type SubClusterErrorDetail struct {
+	SubCluster string   `json:"subCluster"`
+	Nodes      []string `json:"nodes"`
+	Backend    string   `json:"backend"`
+	Error      string   `json:"error"`
+}
+
+type SubClusterSuccessDetail struct {
+	SubCluster string               `json:"subCluster"`
+	Nodes      []string             `json:"nodes"`
+	Metrics    []string             `json:"metrics"`
+	Scopes     []schema.MetricScope `json:"scopes"`
+	Backend    string               `json:"backend"`
+}
+
+type MissingMetricDetail struct {
+	Node   string             `json:"node"`
+	Metric string             `json:"metric"`
+	Scope  schema.MetricScope `json:"scope"`
+}
+
+type AggregatedQueryError struct {
+	Successes []SubClusterSuccessDetail `json:"successes"`
+	Errors    []SubClusterErrorDetail   `json:"errors"`
+}
+
+func (e *AggregatedQueryError) Error() string {
+	details := make([]string, 0, len(e.Errors))
+	for _, d := range e.Errors {
+		details = append(details, fmt.Sprintf("subcluster %s (backend %s, nodes %v): %s", d.SubCluster, d.Backend, d.Nodes, d.Error))
+	}
+	return fmt.Sprintf("[METRICDISPATCH/AGGREGATED] %s", strings.Join(details, "; "))
+}
+
+func (e *AggregatedQueryError) HasErrors() bool {
+	return len(e.Errors) > 0
 }
 
 var metricDataRepos map[string]MetricDataRepository = map[string]MetricDataRepository{}
