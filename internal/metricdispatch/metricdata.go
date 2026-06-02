@@ -121,10 +121,3 @@ func GetMetricDataRepo(cluster string, subcluster string) (MetricDataRepository,
 func GetHealthCheckRepo(cluster string) (MetricDataRepository, error) {
 	return GetMetricDataRepo(cluster, "")
 }
-
-// HasMetricRepo checks if a metric data repository is configured for the given key.
-// It does not fall back to other keys or the internal store.
-func HasMetricRepo(key string) (MetricDataRepository, bool) {
-	repo, ok := metricDataRepos[key]
-	return repo, ok
-}

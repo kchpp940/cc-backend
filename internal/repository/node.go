@@ -285,24 +285,27 @@ func (r *NodeRepository) BatchUpdateNodeStates(updates []NodeStateUpdate) error 
 			if err == sql.ErrNoRows {
 				subcluster, scErr := archive.GetSubClusterByNode(u.Cluster, u.Hostname)
 				if scErr != nil {
-					return fmt.Errorf("BatchUpdateNodeStates: subcluster lookup for '%s' in '%s': %w", u.Hostname, u.Cluster, scErr)
+					cclog.Errorf("BatchUpdateNodeStates: subcluster lookup for '%s' in '%s': %v", u.Hostname, u.Cluster, scErr)
+					continue
 				}
 				node := schema.NodeDB{
 					Hostname: u.Hostname, Cluster: u.Cluster, SubCluster: subcluster,
 				}
 				res, insertErr := stmtInsertNode.Exec(&node)
 				if insertErr != nil {
-					return fmt.Errorf("BatchUpdateNodeStates: insert node '%s': %w", u.Hostname, insertErr)
+					cclog.Errorf("BatchUpdateNodeStates: insert node '%s': %v", u.Hostname, insertErr)
+					continue
 				}
 				id, _ = res.LastInsertId()
 			} else {
-				return fmt.Errorf("BatchUpdateNodeStates: lookup node '%s': %w", u.Hostname, err)
+				cclog.Errorf("BatchUpdateNodeStates: lookup node '%s': %v", u.Hostname, err)
+				continue
 			}
 		}
 
 		u.NodeState.NodeID = id
 		if _, err := stmtInsertState.Exec(u.NodeState); err != nil {
-			return fmt.Errorf("BatchUpdateNodeStates: insert state for '%s': %w", u.Hostname, err)
+			cclog.Errorf("BatchUpdateNodeStates: insert state for '%s': %v", u.Hostname, err)
 		}
 	}
 

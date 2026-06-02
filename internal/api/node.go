@@ -6,7 +6,6 @@
 package api
 
 import (
-	"encoding/json"
 	"fmt"
 	"maps"
 	"net/http"
@@ -24,98 +23,6 @@ import (
 type UpdateNodeStatesRequest struct {
 	Nodes   []schema.NodePayload `json:"nodes"`
 	Cluster string               `json:"cluster" example:"fritz"`
-}
-
-type HealthCheckBackendError struct {
-	SubCluster string `json:"subCluster"`
-	Backend    string `json:"backend"`
-	Error      string `json:"error"`
-}
-
-type HealthCheckSubClusterResult struct {
-	SubCluster string                             `json:"subCluster"`
-	Backend    string                             `json:"backend"`
-	Nodes      map[string]metricstore.HealthCheckResult `json:"nodes"`
-}
-
-type HealthCheckResponse struct {
-	Cluster string                           `json:"cluster"`
-	Success []HealthCheckSubClusterResult    `json:"success"`
-	Errors  []HealthCheckBackendError        `json:"errors,omitempty"`
-}
-
-type subClusterGroup struct {
-	Name        string
-	Nodes       []string
-	MetricNames []string
-	Backend     string
-	Repo        metricdispatch.MetricDataRepository
-}
-
-type clusterResolution struct {
-	Cluster  string
-	Groups   []subClusterGroup
-	Orphans  []string
-}
-
-func validateCluster(cluster string) error {
-	if archive.GetCluster(cluster) == nil {
-		return fmt.Errorf("unknown cluster: %s", cluster)
-	}
-	return nil
-}
-
-func resolveCluster(cluster string, hostnames []string) (*clusterResolution, error) {
-	if err := validateCluster(cluster); err != nil {
-		return nil, err
-	}
-
-	scMap := make(map[string][]string)
-	var orphans []string
-
-	for _, hostname := range hostnames {
-		sc, err := archive.GetSubClusterByNode(cluster, hostname)
-		if err != nil {
-			orphans = append(orphans, hostname)
-			continue
-		}
-		scMap[sc] = append(scMap[sc], hostname)
-	}
-
-	var groups []subClusterGroup
-	for sc, nodes := range scMap {
-		metricList := archive.GetMetricConfigSubCluster(cluster, sc)
-		mn := metricListToNames(metricList)
-		backend := getBackendIdentifier(cluster, sc)
-		repo, err := metricdispatch.GetMetricDataRepo(cluster, sc)
-		if err != nil {
-			repo = nil
-		}
-		groups = append(groups, subClusterGroup{
-			Name:        sc,
-			Nodes:       nodes,
-			MetricNames: mn,
-			Backend:     backend,
-			Repo:        repo,
-		})
-	}
-
-	return &clusterResolution{
-		Cluster: cluster,
-		Groups:  groups,
-		Orphans: orphans,
-	}, nil
-}
-
-func (g *subClusterGroup) RunHealthCheck(cluster string, metrics []string) (map[string]metricstore.HealthCheckResult, error) {
-	if g.Repo == nil {
-		return nil, fmt.Errorf("no metric store configured for subcluster %s", g.Name)
-	}
-	scMetrics := metrics
-	if len(metrics) == 0 {
-		scMetrics = g.MetricNames
-	}
-	return g.Repo.HealthCheck(cluster, g.Nodes, scMetrics)
 }
 
 // metricListToNames converts a map of metric configurations to a list of metric names
@@ -176,66 +83,50 @@ func (api *RestAPI) updateNodeStates(rw http.ResponseWriter, r *http.Request) {
 			http.StatusBadRequest, rw)
 		return
 	}
-
-	if err := processNodeStateUpdate(&req); err != nil {
-		handleError(err, http.StatusBadRequest, rw)
-		return
-	}
-
-	rw.Header().Set("Content-Type", "application/json")
-	rw.WriteHeader(http.StatusOK)
-	if err := json.NewEncoder(rw).Encode(DefaultAPIResponse{
-		Message: fmt.Sprintf("Successfully updated %d node states for cluster %s", len(req.Nodes), req.Cluster),
-	}); err != nil {
-		cclog.Errorf("Failed to encode success response: %v", err)
-	}
-}
-
-func processNodeStateUpdate(req *UpdateNodeStatesRequest) error {
-	if len(req.Nodes) == 0 {
-		return fmt.Errorf("node list is empty for cluster %s", req.Cluster)
-	}
-
-	hostnames := make([]string, 0, len(req.Nodes))
-	for _, node := range req.Nodes {
-		hostnames = append(hostnames, node.Hostname)
-	}
-
-	res, err := resolveCluster(req.Cluster, hostnames)
-	if err != nil {
-		return err
-	}
-
-	if len(res.Orphans) > 0 {
-		return fmt.Errorf("subcluster lookup failed for nodes in cluster %s: %v", req.Cluster, res.Orphans)
-	}
-
-	for _, g := range res.Groups {
-		if g.Repo == nil {
-			return fmt.Errorf("no metric store for cluster %s subcluster %s", req.Cluster, g.Name)
-		}
-	}
-
 	requestReceived := time.Now().Unix()
 	repo := repository.GetNodeRepository()
 
+	// Step 1: Pre-compute node states; only include non-down nodes in health check
 	nodeStates := make(map[string]schema.SchedulerState, len(req.Nodes))
 	for _, node := range req.Nodes {
 		nodeStates[node.Hostname] = determineState(node.States)
 	}
 
+	m := make(map[string][]string)
+	metricNames := make(map[string][]string)
 	healthResults := make(map[string]metricstore.HealthCheckResult)
+
 	startMs := time.Now()
 
-	for _, g := range res.Groups {
-		if len(g.Nodes) == 0 {
+	// Step 2: Build nodeList and metricList per subcluster, skipping down nodes
+	for _, node := range req.Nodes {
+		if nodeStates[node.Hostname] == schema.NodeStateDown {
 			continue
 		}
-		results, err := g.RunHealthCheck(req.Cluster, nil)
-		if err != nil {
-			return fmt.Errorf("health check failed for subcluster %s in cluster %s: %w", g.Name, req.Cluster, err)
+		if sc, err := archive.GetSubClusterByNode(req.Cluster, node.Hostname); err == nil {
+			m[sc] = append(m[sc], node.Hostname)
 		}
-		maps.Copy(healthResults, results)
+	}
+
+	for sc := range m {
+		if sc != "" {
+			metricList := archive.GetMetricConfigSubCluster(req.Cluster, sc)
+			metricNames[sc] = metricListToNames(metricList)
+		}
+	}
+
+	// Step 3: Determine which metric store to query and perform health check
+	healthRepo, err := metricdispatch.GetHealthCheckRepo(req.Cluster)
+	if err != nil {
+		cclog.Warnf("updateNodeStates: no metric store for cluster %s, skipping health check: %v", req.Cluster, err)
+	} else {
+		for sc, nl := range m {
+			if sc != "" {
+				if results, err := healthRepo.HealthCheck(req.Cluster, nl, metricNames[sc]); err == nil {
+					maps.Copy(healthResults, results)
+				}
+			}
+		}
 	}
 
 	cclog.Debugf("Timer updateNodeStates, MemStore HealthCheck: %s", time.Since(startMs))
@@ -273,102 +164,8 @@ func processNodeStateUpdate(req *UpdateNodeStatesRequest) error {
 	}
 
 	if err := repo.BatchUpdateNodeStates(updates); err != nil {
-		return fmt.Errorf("batch update for cluster %s failed: %w", req.Cluster, err)
+		cclog.Errorf("updateNodeStates: batch update for cluster %s failed: %v", req.Cluster, err)
 	}
 
 	cclog.Debugf("Timer updateNodeStates, SQLite Inserts: %s", time.Since(startDB))
-	return nil
-}
-
-func (api *RestAPI) healthCheck(rw http.ResponseWriter, r *http.Request) {
-	req := metricstore.HealthCheckReq{}
-	if err := decode(r.Body, &req); err != nil {
-		handleError(fmt.Errorf("parsing request body failed: %w", err),
-			http.StatusBadRequest, rw)
-		return
-	}
-
-	resp, err := processHealthCheck(&req)
-	if err != nil {
-		handleError(err, http.StatusBadRequest, rw)
-		return
-	}
-
-	rw.Header().Set("Content-Type", "application/json")
-	if len(resp.Errors) > 0 {
-		rw.WriteHeader(http.StatusServiceUnavailable)
-	} else {
-		rw.WriteHeader(http.StatusOK)
-	}
-	if err := json.NewEncoder(rw).Encode(resp); err != nil {
-		cclog.Errorf("Failed to encode health check response: %v", err)
-	}
-}
-
-func getBackendIdentifier(cluster, subcluster string) string {
-	key := cluster + "-" + subcluster
-	if _, ok := metricdispatch.HasMetricRepo(key); ok {
-		return key
-	}
-	if _, ok := metricdispatch.HasMetricRepo(cluster); ok {
-		return cluster
-	}
-	if _, ok := metricdispatch.HasMetricRepo("*"); ok {
-		return "*"
-	}
-	return "internal"
-}
-
-func processHealthCheck(req *metricstore.HealthCheckReq) (*HealthCheckResponse, error) {
-	resp := &HealthCheckResponse{
-		Cluster: req.Cluster,
-		Success: []HealthCheckSubClusterResult{},
-		Errors:  []HealthCheckBackendError{},
-	}
-
-	if len(req.Nodes) == 0 {
-		return nil, fmt.Errorf("node list is empty for cluster %s", req.Cluster)
-	}
-
-	res, err := resolveCluster(req.Cluster, req.Nodes)
-	if err != nil {
-		return nil, err
-	}
-
-	for _, hostname := range res.Orphans {
-		resp.Errors = append(resp.Errors, HealthCheckBackendError{
-			SubCluster: "",
-			Backend:    "archive",
-			Error:      fmt.Sprintf("subcluster lookup failed for node %s", hostname),
-		})
-	}
-
-	for _, g := range res.Groups {
-		if g.Repo == nil {
-			resp.Errors = append(resp.Errors, HealthCheckBackendError{
-				SubCluster: g.Name,
-				Backend:    g.Backend,
-				Error:      fmt.Sprintf("no metric store configured for subcluster %s", g.Name),
-			})
-			continue
-		}
-
-		results, err := g.RunHealthCheck(req.Cluster, req.MetricNames)
-		if err != nil {
-			resp.Errors = append(resp.Errors, HealthCheckBackendError{
-				SubCluster: g.Name,
-				Backend:    g.Backend,
-				Error:      fmt.Sprintf("health check failed: %v", err),
-			})
-			continue
-		}
-
-		resp.Success = append(resp.Success, HealthCheckSubClusterResult{
-			SubCluster: g.Name,
-			Backend:    g.Backend,
-			Nodes:      results,
-		})
-	}
-
-	return resp, nil
 }
